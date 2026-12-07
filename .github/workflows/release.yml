@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag like v1.2.3 builds plugin version 1.2.3.0, attaches the zip to a GitHub release
-# and adds it to manifest.json on the gh-pages branch (the plugin repository URL).
+# and adds it to manifest.json on the gh-pages branch, served as the plugin repository URL
+# https://raw.githubusercontent.com/<owner>/<repo>/gh-pages/manifest.json
 on:
   push:
     tags: ['v*.*.*']

@@ -28,7 +28,7 @@ Jellyfin 12.0 or newer (tested on 12.4.0).
 ## Install
 
 1. Dashboard → Plugins → Repositories → add
-   `https://gustavogebhardt.github.io/jellyfin-plugin-backup/manifest.json`
+   `https://raw.githubusercontent.com/GustavoGebhardt/jellyfin-plugin-backup/gh-pages/manifest.json`
 2. Catalog → **Backup Manager** → Install, then restart Jellyfin.
 3. Dashboard → Backup Manager: pick destinations, save, then **Test destinations** and **Back up now**.
 
