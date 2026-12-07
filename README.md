@@ -13,7 +13,7 @@ The plugin adds what is missing around it:
   not write are never touched.
 - **Encryption** (optional): copies are AES-256 zip files, readable with 7-Zip or `7z x`.
 - **Status**: last run and last success in the plugin page and over the API, with a
-  monitoring endpoint that answers 503 when the last backup failed.
+  optional public health endpoint for monitors (no admin API key needed).
 - **Webhook** (optional): a JSON POST on failure and/or success.
 - **Bring back**: copies a backup from a destination into the server backup folder
   (decrypted), so it shows up in Dashboard → Backups for the official restore.
@@ -49,6 +49,7 @@ handy in Docker:
 | Encryption password | `JELLYFIN_BACKUP_ENCRYPTION_PASSWORD` |
 | S3 access key | `JELLYFIN_BACKUP_S3_ACCESS_KEY` |
 | S3 secret key | `JELLYFIN_BACKUP_S3_SECRET_KEY` |
+| Health endpoint token (optional) | `JELLYFIN_BACKUP_HEALTH_TOKEN` |
 
 Keep a copy of the encryption password somewhere else: without it the copies cannot be restored.
 
@@ -70,10 +71,11 @@ backup folder.
 
 ## API
 
-All endpoints need an administrator (session or API key from Dashboard → API Keys).
+All endpoints except `Health` need an administrator (session or API key from Dashboard → API Keys).
 
 | Method | Path | What |
 | --- | --- | --- |
+| GET | `/BackupManager/Health` | Optional, off by default, no admin key. Only `{"status": "ok\|late\|failed", "lastSuccess": "..."}`: 200 when ok, 503 otherwise, 404 when off. |
 | GET | `/BackupManager/Status` | Last run, last success, running, secret sources. Add `?failIfUnhealthy=true` to get 503 when the last run failed or none exists. |
 | POST | `/BackupManager/Run` | Starts the backup task (202; 409 if one is running). |
 | POST | `/BackupManager/Destinations/Test` | Connects to and lists every enabled destination. |
@@ -82,12 +84,28 @@ All endpoints need an administrator (session or API key from Dashboard → API K
 | GET | `/BackupManager/Secrets` | Where each secret comes from: `environment`, `stored` or `missing`. |
 | POST | `/BackupManager/Secrets` | Sets secrets: `{"EncryptionPassword": "...", "S3AccessKey": null, "S3SecretKey": ""}` (null keeps, empty clears). |
 
-Monitoring example (Uptime Kuma, curl…):
+### Monitoring
+
+In Jellyfin every API key is an administrator key, so a monitor (Uptime Kuma, curl…) should
+not hold one. Turn on **Health endpoint for monitors** in the plugin page instead:
+
+- `failed`: the last run failed, or there was never a success.
+- `late`: the last success is older than the configured hours (default 26).
+- `ok`: otherwise. Only `ok` answers 200.
+
+It never returns file names, paths or error messages. Optionally set a health token (a
+random string, not a Jellyfin key); the monitor then sends it in a header:
 
 ```sh
-curl -fsS -H 'Authorization: MediaBrowser Token="<api key>"' \
-  'https://jellyfin.example/BackupManager/Status?failIfUnhealthy=true'
+curl -fsS -H 'X-Backup-Health-Token: <health token>' https://jellyfin.example/BackupManager/Health
 ```
+
+In Uptime Kuma: an HTTP monitor on that URL, with the header under *Headers* as
+`{"X-Backup-Health-Token": "<health token>"}`. The token is only accepted in the header,
+not in the URL, so it does not end up in proxy logs.
+
+The full `GET /BackupManager/Status` (with `?failIfUnhealthy=true` for 503 on failure)
+stays admin only.
 
 Webhook body:
 

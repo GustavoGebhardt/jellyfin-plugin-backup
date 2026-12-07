@@ -90,6 +90,17 @@
                 <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnFailure"><span>Notify on failure</span></label></div>
                 <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnSuccess"><span>Notify on success</span></label></div>
 
+                <h3 class="sectionTitle">Health endpoint for monitors</h3>
+                <p class="fieldDescription">GET <code>/BackupManager/Health</code> without an admin API key. It answers only ok, late or failed and the time of the last success: HTTP 200 when ok, 503 otherwise. Off: 404.</p>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="HealthEndpointEnabled"><span>Enable the health endpoint</span></label></div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" min="1" id="HealthMaxAgeHours" label="Report &quot;late&quot; when the last success is older than (hours)">
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="SecretHealthToken" autocomplete="new-password" label="Health token (optional)">
+                    <div class="fieldDescription">When set, the monitor must send it in the <code>X-Backup-Health-Token</code> header. Leave empty to keep the current one. <span class="bm-secret-source" data-secret="HealthToken"></span></div>
+                </div>
+
                 <div class="bm-buttons">
                     <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
                 </div>
@@ -104,10 +115,10 @@
         (function () {
             var pluginId = '959379ff-76e0-4e5b-ac0c-ec7f81a6c609';
             var page = document.querySelector('#BackupManagerPage');
-            var checkboxes = ['IncludeMetadata', 'IncludeSubtitles', 'IncludeTrickplay', 'EncryptCopies', 'LocalEnabled', 'S3Enabled', 'S3ForcePathStyle', 'WebhookOnFailure', 'WebhookOnSuccess'];
+            var checkboxes = ['IncludeMetadata', 'IncludeSubtitles', 'IncludeTrickplay', 'EncryptCopies', 'LocalEnabled', 'S3Enabled', 'S3ForcePathStyle', 'WebhookOnFailure', 'WebhookOnSuccess', 'HealthEndpointEnabled'];
             var texts = ['LocalPath', 'S3ServiceUrl', 'S3Region', 'S3Bucket', 'S3Prefix', 'WebhookUrl'];
-            var numbers = ['KeepDaily', 'KeepWeekly', 'KeepMonthly', 'KeepLocalArchives'];
-            var secrets = ['EncryptionPassword', 'S3AccessKey', 'S3SecretKey'];
+            var numbers = ['KeepDaily', 'KeepWeekly', 'KeepMonthly', 'KeepLocalArchives', 'HealthMaxAgeHours'];
+            var secrets = ['EncryptionPassword', 'S3AccessKey', 'S3SecretKey', 'HealthToken'];
 
             function $(id) { return page.querySelector('#' + id); }
             function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
