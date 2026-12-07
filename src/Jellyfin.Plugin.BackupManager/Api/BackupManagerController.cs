@@ -15,7 +15,13 @@ using Microsoft.AspNetCore.Mvc;
 namespace Jellyfin.Plugin.BackupManager.Api;
 
 /// <summary>Request body to set or clear secrets. Null = unchanged, empty = clear.</summary>
-public sealed record SecretsUpdate(string? EncryptionPassword, string? S3AccessKey, string? S3SecretKey, string? HealthToken = null);
+public sealed record SecretsUpdate(
+    string? EncryptionPassword,
+    string? S3AccessKey,
+    string? S3SecretKey,
+    string? HealthToken = null,
+    string? WebhookHeaders = null,
+    string? WebhookSecret = null);
 
 /// <summary>
 /// Backup Manager API. Admin only (an admin API key works, for monitoring).
@@ -45,18 +51,22 @@ public class BackupManagerController : ControllerBase
     private static PluginConfiguration Config => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
     /// <summary>
-    /// Status of the last backup, for the dashboard and for monitoring. With
-    /// <c>?failIfUnhealthy=true</c> answers 503 when the last run failed or there was none,
-    /// so a plain HTTP monitor (Uptime Kuma…) can alert.
+    /// Status of the last backup, for the dashboard and for monitoring. <c>status</c> is ok,
+    /// late (no success for <c>maxAgeHours</c>, default from the settings) or failed. With
+    /// <c>?failIfUnhealthy=true</c> answers 503 unless ok, so a plain HTTP monitor can alert.
     /// </summary>
     [HttpGet("Status")]
-    public ActionResult<object> GetStatus([FromQuery] bool failIfUnhealthy = false)
+    public ActionResult<object> GetStatus([FromQuery] bool failIfUnhealthy = false, [FromQuery] int? maxAgeHours = null)
     {
         var state = _state.Load();
-        var healthy = state.LastRun?.Success == true;
+        var maxAge = TimeSpan.FromHours(Math.Max(1, maxAgeHours ?? Config.HealthMaxAgeHours));
+        var (status, _) = HealthCheck.Evaluate(state, DateTimeOffset.UtcNow, maxAge);
+        var healthy = status == HealthCheck.Ok;
         var body = new
         {
             healthy,
+            status,
+            maxAgeHours = maxAge.TotalHours,
             running = BackupRunner.IsRunning,
             lastRun = state.LastRun,
             lastSuccess = state.LastSuccess,
@@ -200,12 +210,26 @@ public class BackupManagerController : ControllerBase
     [HttpPost("Secrets")]
     public ActionResult SetSecrets([FromBody, Required] SecretsUpdate update)
     {
+        if (!string.IsNullOrEmpty(update.EncryptionPassword)
+            && SecretNames.CheckEncryptionPassword(update.EncryptionPassword) is { } weak)
+        {
+            return BadRequest(new { error = weak });
+        }
+
+        if (!string.IsNullOrEmpty(update.WebhookHeaders)
+            && WebhookNotifier.ParseHeaders(update.WebhookHeaders).IgnoredLines is { Count: > 0 } bad)
+        {
+            return BadRequest(new { error = "Invalid webhook header on line " + string.Join(", ", bad) + ". Use one \"Name: value\" per line." });
+        }
+
         _secrets.Update(new Dictionary<string, string?>
         {
             [SecretNames.EncryptionPassword] = update.EncryptionPassword,
             [SecretNames.S3AccessKey] = update.S3AccessKey,
             [SecretNames.S3SecretKey] = update.S3SecretKey,
             [SecretNames.HealthToken] = update.HealthToken,
+            [SecretNames.WebhookHeaders] = update.WebhookHeaders,
+            [SecretNames.WebhookSecret] = update.WebhookSecret,
         });
         return NoContent();
     }

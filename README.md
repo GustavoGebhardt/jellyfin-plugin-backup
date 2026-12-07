@@ -10,16 +10,23 @@ The plugin adds what is missing around it:
   (AWS S3, Backblaze B2, Cloudflare R2, MinIO, Wasabi…).
 - **Retention (GFS)** on each destination: keep the newest backup of each of the last N days,
   weeks and months (default 7/4/6). The newest backup is never deleted. Files the plugin did
-  not write are never touched.
+  not write are never touched. Retention only runs after the new copy is verified on the
+  destination (it exists, with the right size); otherwise the run fails and nothing is deleted.
 - **Encryption** (optional): copies are AES-256 zip files, readable with 7-Zip or `7z x`.
-- **Status**: last run and last success in the plugin page and over the API, with a
-  optional public health endpoint for monitors (no admin API key needed).
-- **Webhook** (optional): a JSON POST on failure and/or success.
+- **Status**: last run and last success in the plugin page and over the API (ok, late or
+  failed), with an optional public health endpoint for monitors (no admin API key needed).
+- **Heartbeat** (optional): pings Healthchecks.io, Uptime Kuma push or Cronitor URLs on start,
+  success and failure, so a backup that never ran is noticed too.
+- **Webhook** (optional): a JSON POST on failure and/or success, with extra headers and an
+  optional HMAC-SHA256 signature.
 - **Bring back**: copies a backup from a destination into the server backup folder
   (decrypted), so it shows up in Dashboard → Backups for the official restore.
 - Server backup folder trimming: keeps only the last N archives the plugin created there.
 
 No other plugin is needed.
+
+A run with no destination enabled counts as **failed**: the archive then exists only on the
+server, which is not a backup you can rely on.
 
 ## Requirements
 
@@ -50,24 +57,48 @@ handy in Docker:
 | S3 access key | `JELLYFIN_BACKUP_S3_ACCESS_KEY` |
 | S3 secret key | `JELLYFIN_BACKUP_S3_SECRET_KEY` |
 | Health endpoint token (optional) | `JELLYFIN_BACKUP_HEALTH_TOKEN` |
+| Webhook extra headers (optional, one `Name: value` per line) | `JELLYFIN_BACKUP_WEBHOOK_HEADERS` |
+| Webhook signing secret (optional) | `JELLYFIN_BACKUP_WEBHOOK_SECRET` |
 
-Keep a copy of the encryption password somewhere else: without it the copies cannot be restored.
+Keep the encryption password and the S3 keys outside the server too (a password manager):
+without the password the encrypted copies cannot be opened, and the server may be what you lose.
+
+### Encryption password
+
+The AES zip format (WinZip AE-2, the one 7-Zip opens) derives the key with PBKDF2-SHA1 and
+only 1000 iterations. That is fixed by the format, so **the strength is in the password**:
+the plugin requires at least 16 characters; a passphrase of 5 or more random words is best.
+A shorter password set through the environment variable makes the run fail with a clear error.
 
 Notes:
 - The webhook URL is stored in the plugin configuration; if it carries a token, only the
   host is ever logged.
 - The archive Jellyfin writes in its own backup folder is not encrypted (that is Jellyfin's
   behaviour); encryption applies to the copies sent to destinations.
+- Encrypting writes a temporary copy next to the archive, so the backup folder needs about the
+  archive size free on top of what Jellyfin itself requires. The plugin checks this before
+  encrypting and fails clearly when space is short. Temporary files left by a server that
+  stopped mid-run are removed at the start of the next run.
 
 ## Restore
 
 1. Dashboard → Backup Manager → *Backups on destinations* → **Bring back** on the backup you want.
 2. Dashboard → Backups → restore it (Jellyfin restarts).
 
-On a new server: install Jellyfin and this plugin, set the same destination and secrets,
-then follow the steps above. Without a running plugin, download the file yourself, decrypt
-it if needed (`7z x file.encrypted.zip`, gives the original `.zip`) and put it in Jellyfin's
-backup folder.
+### On a new server
+
+Jellyfin's backup does not contain plugins, plugin settings or this plugin's data folder
+(`backup-manager/`). That is on purpose: the secrets never travel inside the backup. It also
+means that on a new server you must:
+
+1. Install Jellyfin and this plugin again.
+2. Set the same destination and type the secrets again (S3 keys, encryption password) from
+   where you kept them outside the server.
+3. Follow the steps above. After the restore, Jellyfin's data comes back, but the plugin
+   settings stay as you just set them.
+
+Without a running plugin: download the file yourself, decrypt it if needed
+(`7z x file.encrypted.zip`, gives the original `.zip`) and put it in Jellyfin's backup folder.
 
 ## API
 
@@ -76,7 +107,7 @@ All endpoints except `Health` need an administrator (session or API key from Das
 | Method | Path | What |
 | --- | --- | --- |
 | GET | `/BackupManager/Health` | Optional, off by default, no admin key. Only `{"status": "ok\|late\|failed", "lastSuccess": "..."}`: 200 when ok, 503 otherwise, 404 when off. |
-| GET | `/BackupManager/Status` | Last run, last success, running, secret sources. Add `?failIfUnhealthy=true` to get 503 when the last run failed or none exists. |
+| GET | `/BackupManager/Status` | Last run, last success, `status` (ok/late/failed), running, secret sources. `?maxAgeHours=N` overrides the "late" limit; `?failIfUnhealthy=true` answers 503 unless ok. |
 | POST | `/BackupManager/Run` | Starts the backup task (202; 409 if one is running). |
 | POST | `/BackupManager/Destinations/Test` | Connects to and lists every enabled destination. |
 | GET | `/BackupManager/Destinations/{local\|s3}/Backups` | Backups on a destination, newest first. |
@@ -104,8 +135,24 @@ In Uptime Kuma: an HTTP monitor on that URL, with the header under *Headers* as
 `{"X-Backup-Health-Token": "<health token>"}`. The token is only accepted in the header,
 not in the URL, so it does not end up in proxy logs.
 
-The full `GET /BackupManager/Status` (with `?failIfUnhealthy=true` for 503 on failure)
+The full `GET /BackupManager/Status` (with `?failIfUnhealthy=true` for 503 unless ok)
 stays admin only.
+
+### Heartbeat
+
+Push-style monitors alert when a ping does *not* arrive, which catches a task that never ran
+(server off, schedule removed). Set any of the three URLs in the plugin page; each is called
+with GET:
+
+| Service | Start | Success | Failure |
+| --- | --- | --- | --- |
+| Healthchecks.io | `https://hc-ping.com/<uuid>/start` | `https://hc-ping.com/<uuid>` | `https://hc-ping.com/<uuid>/fail` |
+| Uptime Kuma (Push) | — | `https://kuma.example/api/push/<token>?status=up&msg=OK` | `https://kuma.example/api/push/<token>?status=down&msg=failed` |
+| Cronitor | `https://cronitor.link/p/<key>/<job>?state=run` | `…?state=complete` | `…?state=fail` |
+
+A failing heartbeat only logs a warning (host only, never the URL) and does not fail the backup.
+
+### Webhook
 
 Webhook body:
 
@@ -128,13 +175,33 @@ Webhook body:
 }
 ```
 
+Optional extra headers (for example `Authorization: Bearer …`) and a signing secret are
+stored as secrets. With a signing secret, every request carries:
+
+```
+X-BackupManager-Timestamp: 1765090800
+X-BackupManager-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+```
+
+The receiver recomputes the HMAC over the raw body, compares in constant time and rejects old
+timestamps (for example older than 5 minutes) to stop replays:
+
+```python
+import hmac, hashlib, time
+def valid(secret: bytes, ts: str, body: bytes, signature: str) -> bool:
+    if abs(time.time() - int(ts)) > 300:
+        return False
+    expected = "sha256=" + hmac.new(secret, ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+```
+
 ## S3 tips
 
 - Backblaze B2: endpoint `https://s3.<region>.backblazeb2.com`, region e.g. `us-west-004`.
 - Cloudflare R2: endpoint `https://<account id>.r2.cloudflarestorage.com`, region `auto`.
 - MinIO and most self-hosted services: keep *path-style addressing* on.
 - AWS: leave the endpoint empty and set the region.
-- The key only needs list, get, put and delete on the bucket/prefix.
+- The key only needs list, get (also used to verify each copy), put and delete on the bucket/prefix.
 
 ## Build
 

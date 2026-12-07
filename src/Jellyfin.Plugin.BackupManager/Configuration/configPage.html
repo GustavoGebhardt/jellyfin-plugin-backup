@@ -21,6 +21,8 @@
                 #BackupManagerPage .bm-meta { opacity: .75; white-space: nowrap; }
                 #BackupManagerPage .bm-item .emby-button { margin: 0; white-space: nowrap; }
                 #BackupManagerPage .bm-secret-source { opacity: .7; font-size: .9em; }
+                #BackupManagerPage .bm-late { border-left: .3em solid #e0a800; }
+                #BackupManagerPage textarea.bm-textarea { width: 100%; box-sizing: border-box; min-height: 5em; font-family: monospace; padding: .5em; background: rgba(128,128,128,.12); color: inherit; border: 1px solid rgba(128,128,128,.4); border-radius: .2em; }
             </style>
 
             <h2 class="sectionTitle">Backup Manager</h2>
@@ -55,7 +57,7 @@
                 <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="EncryptCopies"><span>Encrypt copies (AES-256 zip)</span></label></div>
                 <div class="inputContainer">
                     <input is="emby-input" type="password" id="SecretEncryptionPassword" autocomplete="new-password" label="Encryption password">
-                    <div class="fieldDescription">Leave empty to keep the current one. <span class="bm-secret-source" data-secret="EncryptionPassword"></span> Without it the copies cannot be restored: store it somewhere else too.</div>
+                    <div class="fieldDescription">At least 16 characters; a passphrase of several random words is best. The zip format derives the key with only 1000 PBKDF2 rounds, so the strength comes from the password. Leave empty to keep the current one. <span class="bm-secret-source" data-secret="EncryptionPassword"></span> Without it the copies cannot be restored: keep it in a password manager, outside this server.</div>
                 </div>
 
                 <h3 class="sectionTitle">Local folder or NAS</h3>
@@ -89,6 +91,21 @@
                 </div>
                 <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnFailure"><span>Notify on failure</span></label></div>
                 <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnSuccess"><span>Notify on success</span></label></div>
+                <div class="inputContainer">
+                    <label for="SecretWebhookHeaders">Extra headers (optional), one <code>Name: value</code> per line</label>
+                    <textarea id="SecretWebhookHeaders" class="bm-textarea" autocomplete="off" spellcheck="false" placeholder="Authorization: Bearer …"></textarea>
+                    <div class="fieldDescription">Stored like the other secrets, never shown again. Leave empty to keep the current ones. <span class="bm-secret-source" data-secret="WebhookHeaders"></span></div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="SecretWebhookSecret" autocomplete="new-password" label="Signing secret (optional, HMAC-SHA256)">
+                    <div class="fieldDescription">When set, each request carries <code>X-BackupManager-Timestamp</code> and <code>X-BackupManager-Signature: sha256=hex(HMAC(secret, timestamp + "." + body))</code>. Leave empty to keep the current one. <span class="bm-secret-source" data-secret="WebhookSecret"></span></div>
+                </div>
+
+                <h3 class="sectionTitle">Heartbeat</h3>
+                <p class="fieldDescription">For Healthchecks.io, Uptime Kuma push monitors, Cronitor… The task calls these URLs (GET) when a backup starts, succeeds or fails. A monitor that expects a ping every day also notices a backup that never ran. Leave empty to skip.</p>
+                <div class="inputContainer"><input is="emby-input" type="url" id="HeartbeatStartUrl" label="Start URL"></div>
+                <div class="inputContainer"><input is="emby-input" type="url" id="HeartbeatSuccessUrl" label="Success URL"></div>
+                <div class="inputContainer"><input is="emby-input" type="url" id="HeartbeatFailureUrl" label="Failure URL"></div>
 
                 <h3 class="sectionTitle">Health endpoint for monitors</h3>
                 <p class="fieldDescription">GET <code>/BackupManager/Health</code> without an admin API key. It answers only ok, late or failed and the time of the last success: HTTP 200 when ok, 503 otherwise. Off: 404.</p>
@@ -116,9 +133,10 @@
             var pluginId = '959379ff-76e0-4e5b-ac0c-ec7f81a6c609';
             var page = document.querySelector('#BackupManagerPage');
             var checkboxes = ['IncludeMetadata', 'IncludeSubtitles', 'IncludeTrickplay', 'EncryptCopies', 'LocalEnabled', 'S3Enabled', 'S3ForcePathStyle', 'WebhookOnFailure', 'WebhookOnSuccess', 'HealthEndpointEnabled'];
-            var texts = ['LocalPath', 'S3ServiceUrl', 'S3Region', 'S3Bucket', 'S3Prefix', 'WebhookUrl'];
+            var texts = ['LocalPath', 'S3ServiceUrl', 'S3Region', 'S3Bucket', 'S3Prefix', 'WebhookUrl', 'HeartbeatStartUrl', 'HeartbeatSuccessUrl', 'HeartbeatFailureUrl'];
             var numbers = ['KeepDaily', 'KeepWeekly', 'KeepMonthly', 'KeepLocalArchives', 'HealthMaxAgeHours'];
-            var secrets = ['EncryptionPassword', 'S3AccessKey', 'S3SecretKey', 'HealthToken'];
+            var secrets = ['EncryptionPassword', 'S3AccessKey', 'S3SecretKey', 'HealthToken', 'WebhookHeaders', 'WebhookSecret'];
+            var minPassword = 16;
 
             function $(id) { return page.querySelector('#' + id); }
             function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -151,7 +169,7 @@
                 return api('GET', 'BackupManager/Status').then(function (s) {
                     var box = $('bmStatus');
                     var run = s.lastRun;
-                    box.className = 'bm-status ' + (run ? (run.Success || run.success ? 'bm-ok' : 'bm-fail') : '');
+                    box.className = 'bm-status ' + (s.status === 'ok' ? 'bm-ok' : s.status === 'late' ? 'bm-late' : run ? 'bm-fail' : '');
                     if (!run) {
                         box.innerHTML = s.running ? '<b>Backup running…</b>' : '<b>No backup yet.</b>';
                     } else {
@@ -165,7 +183,8 @@
                             + '<br>' + esc(run.FileName || run.fileName || '') + ' · ' + esc(size(run.SizeBytes || run.sizeBytes)) + ((run.Encrypted || run.encrypted) ? ' · encrypted' : '')
                             + (ok ? '' : '<br>Error: ' + esc(run.Error || run.error))
                             + (dests ? '<br>' + dests : '')
-                            + (s.lastSuccess && !ok ? '<br>Last success: ' + esc(when(s.lastSuccess.FinishedUtc || s.lastSuccess.finishedUtc)) : '');
+                            + (s.lastSuccess && !ok ? '<br>Last success: ' + esc(when(s.lastSuccess.FinishedUtc || s.lastSuccess.finishedUtc)) : '')
+                            + (s.status === 'late' ? '<br><b>Late:</b> no successful backup in the last ' + esc(s.maxAgeHours) + ' hours. Check the schedule in Scheduled Tasks.' : '');
                     }
                     var sources = s.secrets || {};
                     page.querySelectorAll('.bm-secret-source').forEach(function (el) {
@@ -222,6 +241,11 @@
                     var v = $('Secret' + k).value;
                     if (v) { update[k] = v; changed = true; } else { update[k] = null; }
                 });
+                if (update.EncryptionPassword && update.EncryptionPassword.length < minPassword) {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('The encryption password must have at least ' + minPassword + ' characters (a passphrase of several words is best).');
+                    return false;
+                }
                 ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                     checkboxes.forEach(function (k) { config[k] = $(k).checked; });
                     texts.forEach(function (k) { config[k] = $(k).value.trim(); });

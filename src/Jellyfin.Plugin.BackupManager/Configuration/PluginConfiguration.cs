@@ -60,6 +60,15 @@ public class PluginConfiguration : BasePluginConfiguration
 
     public bool WebhookOnFailure { get; set; } = true;
 
+    // Heartbeat (Healthchecks.io, Uptime Kuma push, Cronitor…): GET when a run starts, succeeds or fails.
+    // A monitor that expects a ping per day then also catches a backup that never ran.
+
+    public string HeartbeatStartUrl { get; set; } = string.Empty;
+
+    public string HeartbeatSuccessUrl { get; set; } = string.Empty;
+
+    public string HeartbeatFailureUrl { get; set; } = string.Empty;
+
     // Public health endpoint for monitors (off by default).
 
     /// <summary>Gets or sets a value indicating whether GET /BackupManager/Health answers without an admin key.</summary>
