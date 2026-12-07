@@ -1,1 +1,21 @@
-[]
+[
+  {
+    "guid": "959379ff-76e0-4e5b-ac0c-ec7f81a6c609",
+    "versions": [
+      {
+        "version": "1.0.0.0",
+        "changelog": "https://github.com/GustavoGebhardt/jellyfin-plugin-backup/releases/tag/v1.0.0",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/GustavoGebhardt/jellyfin-plugin-backup/releases/download/v1.0.0/backup-manager_1.0.0.0.zip",
+        "checksum": "bd1c042d7a4b34462e0ac05ecc10cc79",
+        "timestamp": "2026-12-07T17:05:01Z"
+      }
+    ],
+    "name": "Backup Manager",
+    "description": "Completes Jellyfin's built-in backup: runs it on a schedule, keeps a daily/weekly/monthly history, optionally encrypts the copies (AES-256 zip), copies them to a local folder or NAS and to S3-compatible storage (AWS, Backblaze B2, Cloudflare R2, MinIO), reports the last run in the dashboard and over the API, can call a webhook, and brings a copy back for Jellyfin's own restore.",
+    "overview": "Scheduled backups with retention, encryption and copies to a folder, NAS or S3",
+    "owner": "GustavoGebhardt",
+    "category": "General",
+    "imageUrl": ""
+  }
+]
