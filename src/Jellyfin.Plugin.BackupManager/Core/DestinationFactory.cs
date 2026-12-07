@@ -4,6 +4,8 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.BackupManager.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.BackupManager.Core;
 
@@ -11,15 +13,20 @@ namespace Jellyfin.Plugin.BackupManager.Core;
 public sealed class DestinationFactory : IDestinationFactory
 {
     private readonly SecretStore _secrets;
+    private readonly ILogger _logger;
 
-    public DestinationFactory(SecretStore secrets) => _secrets = secrets;
+    public DestinationFactory(SecretStore secrets, ILogger<DestinationFactory>? logger = null)
+    {
+        _secrets = secrets;
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
+    }
 
     public IReadOnlyList<(string Id, IBackupDestination? Destination, string? Error)> Create(PluginConfiguration config)
     {
         var list = new List<(string, IBackupDestination?, string?)>();
         if (config.LocalEnabled)
         {
-            list.Add(Build("local", () => new LocalFolderDestination(config.LocalPath)));
+            list.Add(Build("local", () => new LocalFolderDestination(config.LocalPath, logger: _logger)));
         }
 
         if (config.S3Enabled)

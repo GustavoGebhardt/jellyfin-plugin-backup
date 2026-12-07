@@ -601,6 +601,75 @@ public class LocalFolderDurabilityTests
         }
     }
 
+    private static Task NoWait(TimeSpan delay, CancellationToken token) => Task.CompletedTask;
+
+    private sealed class ListLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        public List<string> Lines { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add(formatter(state, exception));
+    }
+
+    [Fact]
+    public async Task ShortSizeAfterRenameFailsWithStepAndAttemptsAndLeavesNoFile()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var waits = new List<TimeSpan>();
+        var log = new ListLogger();
+        // The share reports fewer bytes for the final name, every time (a real truncation).
+        var nas = new LocalFolderDestination(
+            dir.File("nas"),
+            logger: log,
+            delay: (d, _) => { waits.Add(d); return Task.CompletedTask; },
+            readSize: p => p.EndsWith(".partial", StringComparison.Ordinal) ? new FileInfo(p).Length : new FileInfo(p).Length - 1000);
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
+
+        Assert.Contains("attempt 1 of 2 [size after rename]: size 261144 of 262144 bytes (read 6 times over 67 s", ex.Message);
+        Assert.Contains("attempt 2 of 2 [size after rename]", ex.Message);
+        Assert.Equal(2 * LocalFolderDestination.SettleDelays.Count, waits.Count);
+        Assert.Empty(Directory.EnumerateFiles(dir.File("nas"))); // nothing under the final name
+        Assert.Equal(2, log.Lines.Count(l => l.Contains("[size after rename]", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ASizeThatCatchesUpIsAcceptedOnlyWhenItMatchesExactly()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var log = new ListLogger();
+        var reads = 0;
+        // Attribute cache lag: the first two fresh reads after the rename are short, then exact.
+        var nas = new LocalFolderDestination(
+            dir.File("nas"),
+            logger: log,
+            delay: NoWait,
+            readSize: p => !p.EndsWith(".partial", StringComparison.Ordinal) && ++reads <= 2 ? 4096 : new FileInfo(p).Length);
+
+        await nas.UploadAsync(source, Name, CancellationToken.None);
+
+        Assert.Equal(3, reads);
+        Assert.Equal(new FileInfo(source).Length, new FileInfo(dir.File("nas/" + Name)).Length);
+        Assert.Contains(log.Lines, l => l.Contains("was 4096, 4096 and reached the expected 262144 bytes after 7 s", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FreshSizeReadWorksOnARealFile()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var nas = new LocalFolderDestination(dir.File("nas"), delay: (_, _) => throw new InvalidOperationException("must not wait"));
+        await nas.UploadAsync(source, Name, CancellationToken.None);
+        Assert.Equal(new FileInfo(source).Length, await nas.GetSizeAsync(Name, CancellationToken.None));
+    }
+
     private static async Task<(TempDir Dir, string Source)> Source()
     {
         var dir = new TempDir();
@@ -618,9 +687,11 @@ public class LocalFolderDurabilityTests
         var opened = 0;
         var nas = new LocalFolderDestination(dir.File("nas"), p => { opened++; return new FailingFlushStream(p); });
 
-        await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
 
         Assert.Equal(LocalFolderDestination.Attempts, opened);
+        Assert.Contains("attempt 1 of 2 [fsync]: Input/output error", ex.Message);
+        Assert.Contains("attempt 2 of 2 [fsync]: Input/output error", ex.Message);
         Assert.Empty(Directory.EnumerateFiles(dir.File("nas")));
     }
 
@@ -629,11 +700,11 @@ public class LocalFolderDurabilityTests
     {
         var (dir, source) = await Source();
         using var _ = dir;
-        var nas = new LocalFolderDestination(dir.File("nas"), p => new TruncatingStream(p));
+        var nas = new LocalFolderDestination(dir.File("nas"), p => new TruncatingStream(p), delay: NoWait);
 
         var ex = await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
 
-        Assert.Contains("incomplete", ex.Message);
+        Assert.Contains("attempt 2 of 2 [size before rename]: size 131072 of 262144 bytes", ex.Message);
         Assert.Empty(Directory.EnumerateFiles(dir.File("nas")));
     }
 
