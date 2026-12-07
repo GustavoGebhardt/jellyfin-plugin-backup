@@ -9,6 +9,8 @@ using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
 using Amazon.S3.Transfer;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.BackupManager.Core;
 
@@ -46,12 +48,30 @@ public interface IBackupDestination
 /// <summary>A local or mounted folder (for example a NAS share).</summary>
 public sealed class LocalFolderDestination : IBackupDestination
 {
+    /// <summary>
+    /// Waits between fresh size reads when the size does not match yet (about 67 s in total,
+    /// longer than the default NFS attribute cache limit of 60 s).
+    /// </summary>
+    public static readonly IReadOnlyList<TimeSpan> SettleDelays =
+        [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30)];
+
     private readonly string _folder;
     private readonly Func<string, FileStream> _create;
+    private readonly ILogger _logger;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly Func<string, long> _readSize;
 
     /// <param name="folder">Absolute folder path.</param>
     /// <param name="create">Opens the partial file for writing (tests inject failing streams).</param>
-    public LocalFolderDestination(string folder, Func<string, FileStream>? create = null)
+    /// <param name="logger">Receives one line per failed attempt and per late size.</param>
+    /// <param name="delay">Waits between size reads (tests skip the wait).</param>
+    /// <param name="readSize">Reads a file size (tests simulate a share that reports less).</param>
+    public LocalFolderDestination(
+        string folder,
+        Func<string, FileStream>? create = null,
+        ILogger? logger = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        Func<string, long>? readSize = null)
     {
         if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathRooted(folder))
         {
@@ -60,6 +80,9 @@ public sealed class LocalFolderDestination : IBackupDestination
 
         _folder = folder;
         _create = create ?? File.Create;
+        _logger = logger ?? NullLogger.Instance;
+        _delay = delay ?? Task.Delay;
+        _readSize = readSize ?? ReadFreshSize;
     }
 
     public string Id => "local";
@@ -73,33 +96,47 @@ public sealed class LocalFolderDestination : IBackupDestination
     public static int Attempts { get; } = 2;
 
     /// <summary>
-    /// Copies to "name.partial", forces it to disk (fsync), checks its size and only then renames
-    /// it. On network shares (NFS, SMB) data is written back on close and a write-back error at
-    /// close is not reported by .NET, so without fsync a copy can end up silently truncated.
-    /// One failed attempt is retried; a failed attempt never leaves a final file behind.
+    /// Copies to "name.partial", forces it to disk (fsync), checks its size, renames it and checks
+    /// the size again. Sizes are read on a newly opened handle, so on NFS they come from the
+    /// server (close-to-open) and not from what this client believes it wrote. A size that does
+    /// not match is read again for about a minute before the attempt fails: only an exact match
+    /// passes, so a real truncation is never accepted. One failed attempt is retried; a failed
+    /// attempt never leaves a file behind. The error names every attempt and the step that failed.
     /// </summary>
     public async Task UploadAsync(string localPath, string name, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(_folder);
         RemoveOrphans();
         var target = SafePath(name);
-        for (var attempt = 1; ; attempt++)
+        var failures = new List<string>();
+        for (var attempt = 1; attempt <= Attempts; attempt++)
         {
             try
             {
                 await CopyOnceAsync(localPath, target, cancellationToken).ConfigureAwait(false);
+                if (failures.Count > 0)
+                {
+                    _logger.LogWarning("Copy of {Name} to {Folder} succeeded on attempt {Attempt} of {Attempts}", name, _folder, attempt, Attempts);
+                }
+
                 return;
             }
-            catch (IOException) when (attempt < Attempts && !cancellationToken.IsCancellationRequested)
+            catch (CopyStepException ex) when (!cancellationToken.IsCancellationRequested)
             {
-                // Try once more: slow NAS shares time out now and then.
+                var line = $"attempt {attempt} of {Attempts} [{ex.Step}]: {ex.Message}";
+                failures.Add(line);
+                _logger.LogWarning("Copy of {Name} to {Folder} failed, {Detail}", name, _folder, line);
             }
         }
+
+        throw new IOException("Folder copy failed: " + string.Join("; ", failures));
     }
 
     private async Task CopyOnceAsync(string localPath, string target, CancellationToken cancellationToken)
     {
         var partial = target + ".partial";
+        var renamed = false;
+        var step = "copy";
         try
         {
             var expected = new FileInfo(localPath).Length;
@@ -107,22 +144,82 @@ public sealed class LocalFolderDestination : IBackupDestination
             await using (var output = _create(partial))
             {
                 await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+                step = "fsync";
                 output.Flush(flushToDisk: true); // surfaces write-back errors that close() would hide
+                step = "close";
             }
 
-            var written = new FileInfo(partial).Length;
-            if (written != expected)
-            {
-                throw new IOException($"The copy in the folder is incomplete ({written} of {expected} bytes).");
-            }
+            step = "size before rename";
+            await CheckSizeAsync(partial, expected, cancellationToken).ConfigureAwait(false);
 
+            step = "rename";
             File.Move(partial, target, overwrite: true);
+            renamed = true;
+
+            step = "size after rename";
+            await CheckSizeAsync(target, expected, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             TryDelete(partial);
+            if (renamed)
+            {
+                TryDelete(target); // never leave an incomplete backup under a final name
+            }
+
+            if (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new CopyStepException(step, ex.Message, ex);
+            }
+
             throw;
         }
+    }
+
+    /// <summary>
+    /// Reads the size on a newly opened handle until it equals <paramref name="expected"/>.
+    /// Waits only while it does not match; fails with every size seen.
+    /// </summary>
+    private async Task CheckSizeAsync(string path, long expected, CancellationToken cancellationToken)
+    {
+        var seen = new List<long>();
+        var waited = TimeSpan.Zero;
+        for (var i = 0; ; i++)
+        {
+            var size = _readSize(path);
+
+            if (size == expected)
+            {
+                if (seen.Count > 0)
+                {
+                    _logger.LogWarning(
+                        "Size of {File} was {Seen} and reached the expected {Expected} bytes after {Seconds} s",
+                        Path.GetFileName(path),
+                        string.Join(", ", seen),
+                        expected,
+                        waited.TotalSeconds);
+                }
+
+                return;
+            }
+
+            seen.Add(size);
+            if (i >= SettleDelays.Count)
+            {
+                throw new IOException(
+                    $"size {size} of {expected} bytes (read {seen.Count} times over {waited.TotalSeconds} s: {string.Join(", ", seen)})");
+            }
+
+            await _delay(SettleDelays[i], cancellationToken).ConfigureAwait(false);
+            waited += SettleDelays[i];
+        }
+    }
+
+    /// <summary>Size seen on a newly opened handle: on NFS, opening revalidates with the server.</summary>
+    private static long ReadFreshSize(string path)
+    {
+        using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return RandomAccess.GetLength(handle);
     }
 
     private static void TryDelete(string path)
@@ -139,6 +236,15 @@ public sealed class LocalFolderDestination : IBackupDestination
         {
             // Same.
         }
+    }
+
+    /// <summary>A failed step of one copy attempt.</summary>
+    private sealed class CopyStepException : IOException
+    {
+        public CopyStepException(string step, string message, Exception inner)
+            : base(message, inner) => Step = step;
+
+        public string Step { get; }
     }
 
     public Task<IReadOnlyList<RemoteBackup>> ListAsync(CancellationToken cancellationToken)
@@ -173,8 +279,8 @@ public sealed class LocalFolderDestination : IBackupDestination
 
     public Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken)
     {
-        var file = new FileInfo(SafePath(name));
-        return Task.FromResult(file.Exists ? file.Length : (long?)null);
+        var path = SafePath(name);
+        return Task.FromResult(File.Exists(path) ? _readSize(path) : (long?)null);
     }
 
     /// <summary>
