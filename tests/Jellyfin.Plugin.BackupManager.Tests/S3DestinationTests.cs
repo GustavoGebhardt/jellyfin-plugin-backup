@@ -43,6 +43,9 @@ public class S3DestinationTests
         Assert.True(item.Encrypted);
         Assert.Equal(bytes.Length, item.SizeBytes);
 
+        Assert.Equal(bytes.Length, await destination.GetSizeAsync(name, CancellationToken.None));
+        Assert.Null(await destination.GetSizeAsync(BackupFileName.For(DateTimeOffset.UtcNow.AddDays(-1), false), CancellationToken.None));
+
         await destination.DownloadAsync(name, dir.File("out.zip"), CancellationToken.None);
         Assert.Equal(bytes, await File.ReadAllBytesAsync(dir.File("out.zip")));
 

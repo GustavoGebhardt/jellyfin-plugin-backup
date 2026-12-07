@@ -12,6 +12,14 @@ public static class SecretNames
     public const string S3AccessKey = "S3AccessKey";
     public const string S3SecretKey = "S3SecretKey";
     public const string HealthToken = "HealthToken";
+    public const string WebhookHeaders = "WebhookHeaders";
+    public const string WebhookSecret = "WebhookSecret";
+
+    /// <summary>
+    /// Minimum length of the encryption password. The AES zip format derives its key with
+    /// PBKDF2-SHA1 and only 1000 iterations, so the strength has to come from the password.
+    /// </summary>
+    public const int MinEncryptionPasswordLength = 16;
 
     /// <summary>Gets every known secret and the environment variable that overrides it.</summary>
     public static IReadOnlyDictionary<string, string> EnvironmentVariables { get; } = new Dictionary<string, string>
@@ -20,7 +28,15 @@ public static class SecretNames
         [S3AccessKey] = "JELLYFIN_BACKUP_S3_ACCESS_KEY",
         [S3SecretKey] = "JELLYFIN_BACKUP_S3_SECRET_KEY",
         [HealthToken] = "JELLYFIN_BACKUP_HEALTH_TOKEN",
+        [WebhookHeaders] = "JELLYFIN_BACKUP_WEBHOOK_HEADERS",
+        [WebhookSecret] = "JELLYFIN_BACKUP_WEBHOOK_SECRET",
     };
+
+    /// <summary>Returns an error message when the password is too weak, otherwise null.</summary>
+    public static string? CheckEncryptionPassword(string password)
+        => password.Length < MinEncryptionPasswordLength
+            ? $"The encryption password must have at least {MinEncryptionPasswordLength} characters (a passphrase of several words is best)."
+            : null;
 }
 
 /// <summary>

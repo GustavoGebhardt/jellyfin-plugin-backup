@@ -167,6 +167,8 @@ public class SecretStoreTests
 
 public class BackupRunnerTests
 {
+    private const string Password = "correct horse battery staple";
+
     private sealed class FakeCreator(string folder) : IBackupCreator
     {
         public int Count { get; private set; }
@@ -199,6 +201,33 @@ public class BackupRunnerTests
         public Task DownloadAsync(string name, string localPath, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task DeleteAsync(string name, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    /// <summary>A folder whose uploads silently lose data (a truncating NAS or proxy).</summary>
+    private sealed class TruncatingDestination(LocalFolderDestination inner) : IBackupDestination
+    {
+        public string Id => "local";
+
+        public string DisplayName => "truncating";
+
+        public async Task UploadAsync(string localPath, string name, CancellationToken cancellationToken)
+        {
+            var bytes = await File.ReadAllBytesAsync(localPath, cancellationToken);
+            var half = Path.GetTempFileName();
+            await File.WriteAllBytesAsync(half, bytes[..(bytes.Length / 2)], cancellationToken);
+            await inner.UploadAsync(half, name, cancellationToken);
+            File.Delete(half);
+        }
+
+        public Task<IReadOnlyList<RemoteBackup>> ListAsync(CancellationToken cancellationToken) => inner.ListAsync(cancellationToken);
+
+        public Task DownloadAsync(string name, string localPath, CancellationToken cancellationToken) => inner.DownloadAsync(name, localPath, cancellationToken);
+
+        public Task DeleteAsync(string name, CancellationToken cancellationToken) => inner.DeleteAsync(name, cancellationToken);
+
+        public Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken) => inner.GetSizeAsync(name, cancellationToken);
     }
 
     private sealed class FixedFactory(params (string, IBackupDestination?, string?)[] items) : IDestinationFactory
@@ -206,20 +235,33 @@ public class BackupRunnerTests
         public IReadOnlyList<(string Id, IBackupDestination? Destination, string? Error)> Create(PluginConfiguration config) => items;
     }
 
-    private sealed class CaptureHandler : HttpMessageHandler
+    public sealed class CaptureHandler : HttpMessageHandler
     {
         public List<string> Bodies { get; } = new();
 
+        public List<HttpRequestMessage> Posts { get; } = new();
+
+        public List<string> Pings { get; } = new();
+
+        public HttpStatusCode PingStatus { get; set; } = HttpStatusCode.OK;
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method == HttpMethod.Get)
+            {
+                Pings.Add(request.RequestUri!.ToString());
+                return new HttpResponseMessage(PingStatus);
+            }
+
             Assert.NotNull(request.Content!.Headers.ContentLength); // no chunked body
             Bodies.Add(await request.Content.ReadAsStringAsync(cancellationToken));
+            Posts.Add(request);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 
     private static (BackupRunner Runner, FakeCreator Creator, StateStore State, CaptureHandler Hook, FakeTimeProvider Clock, SecretStore Secrets)
-        Build(TempDir dir, IDestinationFactory factory)
+        Build(TempDir dir, IDestinationFactory factory, Func<string, long?>? freeSpace = null)
     {
         Directory.CreateDirectory(dir.File("backups"));
         var creator = new FakeCreator(dir.File("backups"));
@@ -227,7 +269,7 @@ public class BackupRunnerTests
         var secrets = new SecretStore(dir.File("data/secrets.json"), _ => null);
         var hook = new CaptureHandler();
         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 1, 3, 0, 0, TimeSpan.Zero));
-        var runner = new BackupRunner(creator, factory, secrets, state, new ZipAesEncryptor(), new WebhookNotifier(new HttpClient(hook)), NullLogger.Instance, clock);
+        var runner = new BackupRunner(creator, factory, secrets, state, new ZipAesEncryptor(), new WebhookNotifier(new HttpClient(hook)), NullLogger.Instance, clock, freeSpace);
         return (runner, creator, state, hook, clock, secrets);
     }
 
@@ -237,7 +279,7 @@ public class BackupRunnerTests
         using var dir = new TempDir();
         var nas = new LocalFolderDestination(dir.File("nas"));
         var t = Build(dir, new FixedFactory(("local", nas, null)));
-        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = "pw" });
+        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = Password });
         var config = new PluginConfiguration { EncryptCopies = true, KeepDaily = 3, KeepWeekly = 0, KeepMonthly = 0, KeepLocalArchives = 2, IncludeTrickplay = true };
 
         BackupRun? last = null;
@@ -297,6 +339,142 @@ public class BackupRunnerTests
     }
 
     [Fact]
+    public async Task NoDestinationIsAFailureNotASuccess()
+    {
+        using var dir = new TempDir();
+        var t = Build(dir, new FixedFactory());
+        var run = await t.Runner.RunAsync(new PluginConfiguration { WebhookUrl = "https://hooks.example/x" }, null, CancellationToken.None);
+        Assert.False(run.Success);
+        Assert.Contains("No destination", run.Error);
+        Assert.Null(t.State.Load().LastSuccess);
+        Assert.Single(Directory.GetFiles(dir.File("backups"), "jellyfin-native-*.zip")); // still kept locally
+        Assert.Single(t.Hook.Bodies); // failure webhook is on by default
+    }
+
+    [Fact]
+    public async Task UnverifiedCopyFailsAndRetentionDeletesNothing()
+    {
+        using var dir = new TempDir();
+        var nas = new LocalFolderDestination(dir.File("nas"));
+        var config = new PluginConfiguration { KeepDaily = 1, KeepWeekly = 0, KeepMonthly = 0 };
+        var good = Build(dir, new FixedFactory(("local", nas, null)));
+        Assert.True((await good.Runner.RunAsync(config, null, CancellationToken.None)).Success);
+        good.Clock.Advance(TimeSpan.FromDays(1));
+        Assert.True((await good.Runner.RunAsync(config, null, CancellationToken.None)).Success);
+        var before = (await nas.ListAsync(CancellationToken.None)).Select(b => b.Name).ToList();
+        Assert.Single(before); // retention works when the copy is verified
+
+        using var dir2 = new TempDir();
+        var bad = Build(dir2, new FixedFactory(("local", new TruncatingDestination(nas), null)));
+        bad.Clock.Advance(TimeSpan.FromDays(5));
+        var run = await bad.Runner.RunAsync(config, null, CancellationToken.None);
+
+        Assert.False(run.Success);
+        Assert.Contains("could not be verified", run.Error);
+        Assert.Contains("old backups were not deleted", run.Error);
+        var after = (await nas.ListAsync(CancellationToken.None)).Select(b => b.Name).ToList();
+        Assert.Equal(before, after); // old verified backup kept, broken new copy removed
+    }
+
+    [Fact]
+    public async Task ShortEncryptionPasswordFailsBeforeAnyCopy()
+    {
+        using var dir = new TempDir();
+        var t = Build(dir, new FixedFactory(("local", new LocalFolderDestination(dir.File("nas")), null)));
+        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = "short-pw" });
+        var run = await t.Runner.RunAsync(new PluginConfiguration { EncryptCopies = true }, null, CancellationToken.None);
+        Assert.False(run.Success);
+        Assert.Contains("at least 16 characters", run.Error);
+        Assert.False(Directory.Exists(dir.File("nas")) && Directory.EnumerateFiles(dir.File("nas")).Any());
+    }
+
+    [Fact]
+    public async Task NotEnoughSpaceToEncryptFailsWithoutWritingTheTempFile()
+    {
+        using var dir = new TempDir();
+        var t = Build(dir, new FixedFactory(("local", new LocalFolderDestination(dir.File("nas")), null)), _ => 10 * 1024 * 1024);
+        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = Password });
+        var run = await t.Runner.RunAsync(new PluginConfiguration { EncryptCopies = true }, null, CancellationToken.None);
+        Assert.False(run.Success);
+        Assert.Contains("Not enough free space", run.Error);
+        Assert.Empty(Directory.GetFiles(dir.File("backups"), "*.tmp"));
+    }
+
+    [Fact]
+    public async Task LeftoverTempFilesAreRemovedAtTheStartOfARun()
+    {
+        using var dir = new TempDir();
+        var t = Build(dir, new FixedFactory(("local", new LocalFolderDestination(dir.File("nas")), null)));
+        var tmp = dir.File("backups/jellyfin-backup-20261130T030000Z.encrypted.zip.tmp");
+        var oldDownload = dir.File("backups/jellyfin-backup-20261129T030000Z.zip.download");
+        var newDownload = dir.File("backups/jellyfin-backup-20261130T030000Z.zip.download");
+        var foreign = dir.File("backups/someone-else.tmp");
+        foreach (var f in new[] { tmp, oldDownload, newDownload, foreign })
+        {
+            await File.WriteAllTextAsync(f, "x");
+        }
+
+        File.SetLastWriteTimeUtc(oldDownload, t.Clock.GetUtcNow().UtcDateTime.AddDays(-1));
+        File.SetLastWriteTimeUtc(newDownload, t.Clock.GetUtcNow().UtcDateTime);
+
+        await t.Runner.RunAsync(new PluginConfiguration { LocalEnabled = true }, null, CancellationToken.None);
+
+        Assert.False(File.Exists(tmp));
+        Assert.False(File.Exists(oldDownload));
+        Assert.True(File.Exists(newDownload)); // may belong to a "Bring back" in progress
+        Assert.True(File.Exists(foreign)); // not ours
+    }
+
+    [Fact]
+    public async Task HeartbeatPingsStartAndResultAndNeverFailsTheBackup()
+    {
+        using var dir = new TempDir();
+        var nas = new LocalFolderDestination(dir.File("nas"));
+        var config = new PluginConfiguration
+        {
+            HeartbeatStartUrl = "https://hc.example/abc/start",
+            HeartbeatSuccessUrl = "https://hc.example/abc",
+            HeartbeatFailureUrl = "https://hc.example/abc/fail",
+        };
+
+        var ok = Build(dir, new FixedFactory(("local", nas, null)));
+        Assert.True((await ok.Runner.RunAsync(config, null, CancellationToken.None)).Success);
+        Assert.Equal(["https://hc.example/abc/start", "https://hc.example/abc"], ok.Hook.Pings);
+
+        using var dir2 = new TempDir();
+        var failing = Build(dir2, new FixedFactory(("s3", new FailingDestination(), null)));
+        failing.Hook.PingStatus = HttpStatusCode.InternalServerError; // monitor down: only a warning
+        Assert.False((await failing.Runner.RunAsync(config, null, CancellationToken.None)).Success);
+        Assert.Equal(["https://hc.example/abc/start", "https://hc.example/abc/fail"], failing.Hook.Pings);
+    }
+
+    [Fact]
+    public async Task WebhookCarriesExtraHeadersAndAValidSignature()
+    {
+        using var dir = new TempDir();
+        var t = Build(dir, new FixedFactory(("s3", new FailingDestination(), null)));
+        t.Secrets.Update(new Dictionary<string, string?>
+        {
+            [SecretNames.WebhookHeaders] = "Authorization: Bearer abc\nX-Team: ops",
+            [SecretNames.WebhookSecret] = "hook-secret",
+        });
+
+        await t.Runner.RunAsync(new PluginConfiguration { WebhookUrl = "https://hooks.example/backup" }, null, CancellationToken.None);
+
+        var request = Assert.Single(t.Hook.Posts);
+        Assert.Equal("Bearer abc", request.Headers.GetValues("Authorization").Single());
+        Assert.Equal("ops", request.Headers.GetValues("X-Team").Single());
+        var ts = request.Headers.GetValues(WebhookNotifier.TimestampHeader).Single();
+        Assert.Equal(t.Clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), ts);
+
+        // Independent HMAC over the exact bytes received.
+        var body = System.Text.Encoding.UTF8.GetBytes(Assert.Single(t.Hook.Bodies));
+        using var hmac = new System.Security.Cryptography.HMACSHA256(System.Text.Encoding.UTF8.GetBytes("hook-secret"));
+        var expected = "sha256=" + Convert.ToHexStringLower(hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(ts + ".").Concat(body).ToArray()));
+        Assert.Equal(expected, request.Headers.GetValues(WebhookNotifier.SignatureHeader).Single());
+    }
+
+    [Fact]
     public async Task MisconfiguredDestinationIsReportedNotThrown()
     {
         using var dir = new TempDir();
@@ -313,7 +491,7 @@ public class BackupRunnerTests
         var nas = new LocalFolderDestination(dir.File("nas"));
         var factory = new FixedFactory(("local", nas, null));
         var t = Build(dir, factory);
-        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = "pw" });
+        t.Secrets.Update(new Dictionary<string, string?> { [SecretNames.EncryptionPassword] = Password });
         var config = new PluginConfiguration { EncryptCopies = true };
         var run = await t.Runner.RunAsync(config, null, CancellationToken.None);
 
@@ -324,4 +502,69 @@ public class BackupRunnerTests
         Assert.Equal("backup 1", await File.ReadAllTextAsync(restored));
         Assert.Single(Directory.GetFiles(dir.File("restore")));
     }
+}
+
+public class WebhookHeaderTests
+{
+    [Fact]
+    public void ParsesValidLinesAndReportsBadOnesWithoutValues()
+    {
+        var (headers, ignored) = WebhookNotifier.ParseHeaders(
+            "Authorization: Bearer x:y\r\n\nX-Ok:1\nno colon here\nContent-Type: text/plain\nBad Name: v\nX-Backupmanager-Signature: forged\n: empty");
+        Assert.Equal([new("Authorization", "Bearer x:y"), new KeyValuePair<string, string>("X-Ok", "1")], headers);
+        Assert.Equal([4, 5, 6, 7, 8], ignored);
+    }
+
+    [Fact]
+    public void SignatureMatchesTheDocumentedFormat()
+        => Assert.Equal(
+            // printf '1765090800.{}' | openssl dgst -sha256 -hmac secret
+            "sha256=" + Convert.ToHexStringLower(System.Security.Cryptography.HMACSHA256.HashData("secret"u8.ToArray(), "1765090800.{}"u8.ToArray())),
+            WebhookNotifier.Sign("secret", "1765090800", "{}"u8.ToArray()));
+}
+
+public class VerificationAndCleanupTests
+{
+    [Fact]
+    public async Task LocalSizeAndOldPartialsOnly()
+    {
+        using var dir = new TempDir();
+        var nas = new LocalFolderDestination(dir.File("nas"));
+        Directory.CreateDirectory(dir.File("nas"));
+        var oldPartial = dir.File("nas/jellyfin-backup-20261101T030000Z.zip.partial");
+        var freshPartial = dir.File("nas/jellyfin-backup-20261102T030000Z.zip.partial");
+        var foreign = dir.File("nas/photos.zip.partial");
+        foreach (var f in new[] { oldPartial, freshPartial, foreign })
+        {
+            await File.WriteAllTextAsync(f, "x");
+            File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddDays(-2));
+        }
+
+        File.SetLastWriteTimeUtc(freshPartial, DateTime.UtcNow);
+        await File.WriteAllTextAsync(dir.File("src"), "12345");
+        const string name = "jellyfin-backup-20261207T030000Z.zip";
+
+        Assert.Null(await nas.GetSizeAsync(name, CancellationToken.None));
+        await nas.UploadAsync(dir.File("src"), name, CancellationToken.None);
+        Assert.Equal(5, await nas.GetSizeAsync(name, CancellationToken.None));
+
+        Assert.False(File.Exists(oldPartial));
+        Assert.True(File.Exists(freshPartial)); // another server may be writing it
+        Assert.True(File.Exists(foreign));
+    }
+
+    [Fact]
+    public void ReadsRealFreeSpaceOfANestedFolder()
+    {
+        using var dir = new TempDir();
+        Directory.CreateDirectory(dir.File("a/b"));
+        Assert.InRange(BackupRunner.FreeSpace(dir.File("a/b")) ?? -1, 1, long.MaxValue);
+    }
+
+    [Theory]
+    [InlineData("short", false)]
+    [InlineData("fifteen chars!!", false)]
+    [InlineData("sixteen chars!!!", true)]
+    public void EncryptionPasswordMinimum(string password, bool accepted)
+        => Assert.Equal(accepted, SecretNames.CheckEncryptionPassword(password) is null);
 }

@@ -47,6 +47,7 @@ public sealed class BackupRunner
     private readonly WebhookNotifier _webhook;
     private readonly ILogger _logger;
     private readonly TimeProvider _clock;
+    private readonly Func<string, long?> _freeSpace;
 
     public BackupRunner(
         IBackupCreator creator,
@@ -56,7 +57,8 @@ public sealed class BackupRunner
         IBackupEncryptor encryptor,
         WebhookNotifier webhook,
         ILogger logger,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        Func<string, long?>? freeSpace = null)
     {
         _creator = creator;
         _destinations = destinations;
@@ -66,7 +68,11 @@ public sealed class BackupRunner
         _webhook = webhook;
         _logger = logger;
         _clock = clock ?? TimeProvider.System;
+        _freeSpace = freeSpace ?? FreeSpace;
     }
+
+    /// <summary>Gets the free space kept on top of the archive size when encrypting.</summary>
+    public static long SpaceMarginBytes { get; } = 64L * 1024 * 1024;
 
     /// <summary>Gets a value indicating whether a backup is running now.</summary>
     public static bool IsRunning => Gate.CurrentCount == 0;
@@ -80,6 +86,7 @@ public sealed class BackupRunner
 
         try
         {
+            await PingAsync(config.HeartbeatStartUrl, "start", cancellationToken).ConfigureAwait(false);
             var run = await RunCoreAsync(config, progress, cancellationToken).ConfigureAwait(false);
             var state = _state.Load();
             state.LastRun = run;
@@ -90,6 +97,7 @@ public sealed class BackupRunner
 
             _state.Save(state);
             await NotifyAsync(config, run, cancellationToken).ConfigureAwait(false);
+            await PingAsync(run.Success ? config.HeartbeatSuccessUrl : config.HeartbeatFailureUrl, run.Success ? "success" : "failure", cancellationToken).ConfigureAwait(false);
             return run;
         }
         finally
@@ -109,6 +117,7 @@ public sealed class BackupRunner
         var encrypt = config.EncryptCopies;
         try
         {
+            RemoveOrphans();
             progress?.Report(5);
             archive = await _creator.CreateAsync(
                 new BackupContent(config.IncludeMetadata, config.IncludeSubtitles, config.IncludeTrickplay),
@@ -122,7 +131,8 @@ public sealed class BackupRunner
             fileName = BackupFileName.For(started, encrypt);
             if (destinations.Count == 0)
             {
-                return Finish(started, true, fileName, size, encrypt, null, results);
+                // The archive exists on this server, but nothing was copied: not a success.
+                return Finish(started, false, fileName, size, encrypt, "No destination is enabled: the backup exists only on this server.", results);
             }
 
             upload = archive;
@@ -130,6 +140,19 @@ public sealed class BackupRunner
             {
                 var password = _secrets.Get(SecretNames.EncryptionPassword)
                     ?? throw new InvalidOperationException("Encryption is on but no encryption password is set.");
+                var weak = SecretNames.CheckEncryptionPassword(password);
+                if (weak is not null)
+                {
+                    throw new InvalidOperationException(weak);
+                }
+
+                var free = _freeSpace(_creator.BackupFolder);
+                if (free is not null && free.Value < size + SpaceMarginBytes)
+                {
+                    throw new IOException(
+                        $"Not enough free space in the server backup folder to encrypt: about {Mb(size + SpaceMarginBytes)} MB needed, {Mb(free.Value)} MB free.");
+                }
+
                 upload = Path.Combine(_creator.BackupFolder, fileName + ".tmp");
                 await _encryptor.EncryptAsync(archive, upload, password, cancellationToken).ConfigureAwait(false);
             }
@@ -184,7 +207,19 @@ public sealed class BackupRunner
         try
         {
             await destination.UploadAsync(upload, fileName, cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation("Backup copied to {Destination}", destination.DisplayName);
+
+            // Retention deletes old backups: only after the new copy is confirmed in place.
+            var expected = new FileInfo(upload).Length;
+            var stored = await destination.GetSizeAsync(fileName, cancellationToken).ConfigureAwait(false);
+            if (stored != expected)
+            {
+                // Remove only the broken new copy, so it is never picked for a restore.
+                await TryDeleteRemoteAsync(destination, fileName, cancellationToken).ConfigureAwait(false);
+                throw new IOException(
+                    $"The copy could not be verified (expected {expected} bytes, found {(stored is null ? "no file" : stored + " bytes")}); old backups were not deleted.");
+            }
+
+            _logger.LogInformation("Backup copied to {Destination} and verified", destination.DisplayName);
 
             var policy = new RetentionPolicy(config.KeepDaily, config.KeepWeekly, config.KeepMonthly);
             var existing = await destination.ListAsync(cancellationToken).ConfigureAwait(false);
@@ -218,6 +253,18 @@ public sealed class BackupRunner
         }
     }
 
+    private async Task TryDeleteRemoteAsync(IBackupDestination destination, string fileName, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await destination.DeleteAsync(fileName, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning("Could not remove the unverified copy from {Destination}: {Message}", destination.DisplayName, ex.Message);
+        }
+    }
+
     private void RememberLocalArchive(string archive, int keep)
     {
         var state = _state.Load();
@@ -246,14 +293,90 @@ public sealed class BackupRunner
 
         try
         {
-            await _webhook.SendAsync(url, run, _creator.ServerName, cancellationToken).ConfigureAwait(false);
+            var (headers, ignored) = WebhookNotifier.ParseHeaders(_secrets.Get(SecretNames.WebhookHeaders));
+            if (ignored.Count > 0)
+            {
+                _logger.LogWarning("Webhook header lines ignored (bad syntax or reserved name): {Lines}", string.Join(", ", ignored));
+            }
+
+            await _webhook.SendAsync(url, run, _creator.ServerName, headers, _secrets.Get(SecretNames.WebhookSecret), _clock.GetUtcNow(), cancellationToken)
+                .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            // The URL may carry a token: log only the host.
+            // A timeout is not a cancellation of the run. The URL may carry a token: log only the host.
             _logger.LogWarning("Webhook to {Host} failed: {Message}", url.Host, ex.Message);
         }
     }
+
+    private async Task PingAsync(string? address, string what, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(address))
+        {
+            return;
+        }
+
+        if (!Uri.TryCreate(address.Trim(), UriKind.Absolute, out var url) || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
+        {
+            _logger.LogWarning("Heartbeat {What} URL is not a valid http(s) URL", what);
+            return;
+        }
+
+        try
+        {
+            await _webhook.PingAsync(url, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // Heartbeat URLs carry the check's token: log only the host.
+            _logger.LogWarning("Heartbeat {What} to {Host} failed: {Message}", what, url.Host, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Removes temporary files of this plugin left in the server backup folder when the server
+    /// stopped mid-run. Runs are serialized, so any encryption temp file is an orphan; files
+    /// of "Bring back" may belong to a retrieval in progress, so only old ones are removed.
+    /// </summary>
+    private void RemoveOrphans()
+    {
+        var folder = new DirectoryInfo(_creator.BackupFolder);
+        if (!folder.Exists)
+        {
+            return;
+        }
+
+        var limit = _clock.GetUtcNow().UtcDateTime - LocalFolderDestination.OrphanAge;
+        foreach (var file in folder.EnumerateFiles("jellyfin-backup-*"))
+        {
+            var orphan = file.Extension switch
+            {
+                ".tmp" => true,
+                ".partial" or ".download" => file.LastWriteTimeUtc < limit,
+                _ => false,
+            };
+            if (orphan && BackupFileName.TryParse(Path.GetFileNameWithoutExtension(file.Name), out _, out _))
+            {
+                _logger.LogInformation("Removing leftover temporary file {File}", file.Name);
+                TryDelete(file.FullName);
+            }
+        }
+    }
+
+    /// <summary>Free bytes on the file system holding <paramref name="folder"/>, or null when unknown.</summary>
+    public static long? FreeSpace(string folder)
+    {
+        try
+        {
+            return new DriveInfo(folder).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            return null; // unknown: do not block the backup
+        }
+    }
+
+    private static long Mb(long bytes) => (bytes + (1024 * 1024) - 1) / (1024 * 1024);
 
     private BackupRun Finish(DateTimeOffset started, bool success, string? fileName, long size, bool encrypted, string? error, List<DestinationResult> results)
         => new(started, _clock.GetUtcNow(), success, fileName, size, encrypted, error, results);

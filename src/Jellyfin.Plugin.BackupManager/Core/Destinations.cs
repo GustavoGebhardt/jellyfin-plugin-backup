@@ -38,6 +38,9 @@ public interface IBackupDestination
 
     /// <summary>Deletes one backup.</summary>
     Task DeleteAsync(string name, CancellationToken cancellationToken);
+
+    /// <summary>Returns the size of a stored backup, or null when it does not exist (used to verify a copy).</summary>
+    Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken);
 }
 
 /// <summary>A local or mounted folder (for example a NAS share).</summary>
@@ -59,9 +62,13 @@ public sealed class LocalFolderDestination : IBackupDestination
 
     public string DisplayName => "Folder " + _folder;
 
+    /// <summary>Partial copies older than this are leftovers of an interrupted run and are removed.</summary>
+    public static TimeSpan OrphanAge { get; } = TimeSpan.FromHours(6);
+
     public async Task UploadAsync(string localPath, string name, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(_folder);
+        RemoveOrphans();
         var target = SafePath(name);
         var partial = target + ".partial";
         await using (var input = File.OpenRead(localPath))
@@ -101,6 +108,28 @@ public sealed class LocalFolderDestination : IBackupDestination
     {
         File.Delete(SafePath(name));
         return Task.CompletedTask;
+    }
+
+    public Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken)
+    {
+        var file = new FileInfo(SafePath(name));
+        return Task.FromResult(file.Exists ? file.Length : (long?)null);
+    }
+
+    /// <summary>
+    /// Removes partial copies this plugin left behind when the server stopped mid-copy. Only names
+    /// of this plugin, and only old ones: another server may be writing to a shared folder.
+    /// </summary>
+    private void RemoveOrphans()
+    {
+        var limit = DateTime.UtcNow - OrphanAge;
+        foreach (var file in new DirectoryInfo(_folder).EnumerateFiles("jellyfin-backup-*.zip.partial"))
+        {
+            if (BackupFileName.TryParse(file.Name[..^".partial".Length], out _, out _) && file.LastWriteTimeUtc < limit)
+            {
+                file.Delete();
+            }
+        }
     }
 
     private string SafePath(string name)
@@ -224,6 +253,19 @@ public sealed class S3Destination : IBackupDestination, IDisposable
         if (response.HttpStatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.OK))
         {
             throw new IOException($"S3 refused to delete {name}: {response.HttpStatusCode}.");
+        }
+    }
+
+    public async Task<long?> GetSizeAsync(string name, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var head = await _client.GetObjectMetadataAsync(_settings.Bucket, Key(name), cancellationToken).ConfigureAwait(false);
+            return head.ContentLength;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
         }
     }
 
