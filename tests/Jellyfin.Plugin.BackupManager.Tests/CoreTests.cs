@@ -568,3 +568,88 @@ public class VerificationAndCleanupTests
     public void EncryptionPasswordMinimum(string password, bool accepted)
         => Assert.Equal(accepted, SecretNames.CheckEncryptionPassword(password) is null);
 }
+
+public class LocalFolderDurabilityTests
+{
+    private const string Name = "jellyfin-backup-20261207T030000Z.zip";
+
+    /// <summary>Behaves like an NFS soft mount whose write-back times out: fsync fails.</summary>
+    private sealed class FailingFlushStream(string path) : FileStream(path, FileMode.Create)
+    {
+        public override void Flush(bool flushToDisk)
+        {
+            if (flushToDisk)
+            {
+                throw new IOException("Input/output error");
+            }
+
+            base.Flush(flushToDisk);
+        }
+    }
+
+    /// <summary>Loses the tail of the data on close, without any error (what Rack saw on NFS).</summary>
+    private sealed class TruncatingStream(string path) : FileStream(path, FileMode.Create)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                SetLength(Length / 2);
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private static async Task<(TempDir Dir, string Source)> Source()
+    {
+        var dir = new TempDir();
+        var bytes = new byte[256 * 1024];
+        Random.Shared.NextBytes(bytes);
+        await File.WriteAllBytesAsync(dir.File("src.zip"), bytes);
+        return (dir, dir.File("src.zip"));
+    }
+
+    [Fact]
+    public async Task FsyncFailureFailsAfterOneRetryAndLeavesNoFile()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var opened = 0;
+        var nas = new LocalFolderDestination(dir.File("nas"), p => { opened++; return new FailingFlushStream(p); });
+
+        await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
+
+        Assert.Equal(LocalFolderDestination.Attempts, opened);
+        Assert.Empty(Directory.EnumerateFiles(dir.File("nas")));
+    }
+
+    [Fact]
+    public async Task SilentTruncationIsCaughtBeforeTheRename()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var nas = new LocalFolderDestination(dir.File("nas"), p => new TruncatingStream(p));
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => nas.UploadAsync(source, Name, CancellationToken.None));
+
+        Assert.Contains("incomplete", ex.Message);
+        Assert.Empty(Directory.EnumerateFiles(dir.File("nas")));
+    }
+
+    [Fact]
+    public async Task ATransientFailureIsRetriedOnce()
+    {
+        var (dir, source) = await Source();
+        using var _ = dir;
+        var opened = 0;
+        var nas = new LocalFolderDestination(dir.File("nas"), p => ++opened == 1 ? new FailingFlushStream(p) : File.Create(p));
+
+        await nas.UploadAsync(source, Name, CancellationToken.None);
+
+        Assert.Equal(2, opened);
+        Assert.Equal(new FileInfo(source).Length, await nas.GetSizeAsync(Name, CancellationToken.None));
+        Assert.Equal(await File.ReadAllBytesAsync(source), await File.ReadAllBytesAsync(dir.File("nas/" + Name)));
+        Assert.Single(Directory.EnumerateFiles(dir.File("nas")));
+    }
+}

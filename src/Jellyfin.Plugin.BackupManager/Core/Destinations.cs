@@ -47,8 +47,11 @@ public interface IBackupDestination
 public sealed class LocalFolderDestination : IBackupDestination
 {
     private readonly string _folder;
+    private readonly Func<string, FileStream> _create;
 
-    public LocalFolderDestination(string folder)
+    /// <param name="folder">Absolute folder path.</param>
+    /// <param name="create">Opens the partial file for writing (tests inject failing streams).</param>
+    public LocalFolderDestination(string folder, Func<string, FileStream>? create = null)
     {
         if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathRooted(folder))
         {
@@ -56,6 +59,7 @@ public sealed class LocalFolderDestination : IBackupDestination
         }
 
         _folder = folder;
+        _create = create ?? File.Create;
     }
 
     public string Id => "local";
@@ -65,19 +69,76 @@ public sealed class LocalFolderDestination : IBackupDestination
     /// <summary>Partial copies older than this are leftovers of an interrupted run and are removed.</summary>
     public static TimeSpan OrphanAge { get; } = TimeSpan.FromHours(6);
 
+    /// <summary>Gets how many times a copy is attempted before the destination counts as failed.</summary>
+    public static int Attempts { get; } = 2;
+
+    /// <summary>
+    /// Copies to "name.partial", forces it to disk (fsync), checks its size and only then renames
+    /// it. On network shares (NFS, SMB) data is written back on close and a write-back error at
+    /// close is not reported by .NET, so without fsync a copy can end up silently truncated.
+    /// One failed attempt is retried; a failed attempt never leaves a final file behind.
+    /// </summary>
     public async Task UploadAsync(string localPath, string name, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(_folder);
         RemoveOrphans();
         var target = SafePath(name);
-        var partial = target + ".partial";
-        await using (var input = File.OpenRead(localPath))
-        await using (var output = File.Create(partial))
+        for (var attempt = 1; ; attempt++)
         {
-            await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await CopyOnceAsync(localPath, target, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (IOException) when (attempt < Attempts && !cancellationToken.IsCancellationRequested)
+            {
+                // Try once more: slow NAS shares time out now and then.
+            }
         }
+    }
 
-        File.Move(partial, target, overwrite: true);
+    private async Task CopyOnceAsync(string localPath, string target, CancellationToken cancellationToken)
+    {
+        var partial = target + ".partial";
+        try
+        {
+            var expected = new FileInfo(localPath).Length;
+            await using (var input = File.OpenRead(localPath))
+            await using (var output = _create(partial))
+            {
+                await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+                output.Flush(flushToDisk: true); // surfaces write-back errors that close() would hide
+            }
+
+            var written = new FileInfo(partial).Length;
+            if (written != expected)
+            {
+                throw new IOException($"The copy in the folder is incomplete ({written} of {expected} bytes).");
+            }
+
+            File.Move(partial, target, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(partial);
+            throw;
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+            // Left for the orphan cleanup of a later run.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Same.
+        }
     }
 
     public Task<IReadOnlyList<RemoteBackup>> ListAsync(CancellationToken cancellationToken)
