@@ -15,7 +15,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace Jellyfin.Plugin.BackupManager.Api;
 
 /// <summary>Request body to set or clear secrets. Null = unchanged, empty = clear.</summary>
-public sealed record SecretsUpdate(string? EncryptionPassword, string? S3AccessKey, string? S3SecretKey);
+public sealed record SecretsUpdate(string? EncryptionPassword, string? S3AccessKey, string? S3SecretKey, string? HealthToken = null);
 
 /// <summary>
 /// Backup Manager API. Admin only (an admin API key works, for monitoring).
@@ -66,6 +66,34 @@ public class BackupManagerController : ControllerBase
             secrets = SecretNames.EnvironmentVariables.Keys.ToDictionary(n => n, _secrets.SourceOf),
         };
         return failIfUnhealthy && !healthy ? StatusCode(StatusCodes.Status503ServiceUnavailable, body) : Ok(body);
+    }
+
+    /// <summary>
+    /// Minimal health for monitors that should not hold an admin API key. Off unless enabled in
+    /// the plugin settings (404 then). Requires the plugin's own health token in the
+    /// <c>X-Backup-Health-Token</c> header when one is set. Answers only ok/late/failed and the
+    /// time of the last success: 200 when ok, 503 otherwise.
+    /// </summary>
+    [HttpGet("Health")]
+    [AllowAnonymous]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public ActionResult<object> GetHealth([FromHeader(Name = "X-Backup-Health-Token")] string? token)
+    {
+        var config = Config;
+        if (!config.HealthEndpointEnabled)
+        {
+            return NotFound();
+        }
+
+        if (!HealthCheck.TokenAccepted(_secrets.Get(SecretNames.HealthToken), token))
+        {
+            return Unauthorized();
+        }
+
+        var maxAge = TimeSpan.FromHours(Math.Max(1, config.HealthMaxAgeHours));
+        var (status, lastSuccess) = HealthCheck.Evaluate(_state.Load(), DateTimeOffset.UtcNow, maxAge);
+        var body = new { status, lastSuccess };
+        return status == HealthCheck.Ok ? Ok(body) : StatusCode(StatusCodes.Status503ServiceUnavailable, body);
     }
 
     /// <summary>Starts the backup task now (same as running it from Scheduled Tasks).</summary>
@@ -177,6 +205,7 @@ public class BackupManagerController : ControllerBase
             [SecretNames.EncryptionPassword] = update.EncryptionPassword,
             [SecretNames.S3AccessKey] = update.S3AccessKey,
             [SecretNames.S3SecretKey] = update.S3SecretKey,
+            [SecretNames.HealthToken] = update.HealthToken,
         });
         return NoContent();
     }

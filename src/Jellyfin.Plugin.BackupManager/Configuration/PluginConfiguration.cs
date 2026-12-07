@@ -59,4 +59,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool WebhookOnSuccess { get; set; }
 
     public bool WebhookOnFailure { get; set; } = true;
+
+    // Public health endpoint for monitors (off by default).
+
+    /// <summary>Gets or sets a value indicating whether GET /BackupManager/Health answers without an admin key.</summary>
+    public bool HealthEndpointEnabled { get; set; }
+
+    /// <summary>Gets or sets how old the last success may be before the health check reports "late".</summary>
+    public int HealthMaxAgeHours { get; set; } = 26;
 }

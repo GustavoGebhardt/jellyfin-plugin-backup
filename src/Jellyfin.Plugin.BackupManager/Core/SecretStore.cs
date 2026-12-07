@@ -11,6 +11,7 @@ public static class SecretNames
     public const string EncryptionPassword = "EncryptionPassword";
     public const string S3AccessKey = "S3AccessKey";
     public const string S3SecretKey = "S3SecretKey";
+    public const string HealthToken = "HealthToken";
 
     /// <summary>Gets every known secret and the environment variable that overrides it.</summary>
     public static IReadOnlyDictionary<string, string> EnvironmentVariables { get; } = new Dictionary<string, string>
@@ -18,6 +19,7 @@ public static class SecretNames
         [EncryptionPassword] = "JELLYFIN_BACKUP_ENCRYPTION_PASSWORD",
         [S3AccessKey] = "JELLYFIN_BACKUP_S3_ACCESS_KEY",
         [S3SecretKey] = "JELLYFIN_BACKUP_S3_SECRET_KEY",
+        [HealthToken] = "JELLYFIN_BACKUP_HEALTH_TOKEN",
     };
 }
 
