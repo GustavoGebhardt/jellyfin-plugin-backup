@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Backup Manager</title>
+</head>
+<body>
+<div id="BackupManagerPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-select,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+            <style>
+                #BackupManagerPage .bm-status { padding: 1em; border-radius: .3em; margin-bottom: 1.5em; background: rgba(128,128,128,.12); }
+                #BackupManagerPage .bm-ok { border-left: .3em solid #52b54b; }
+                #BackupManagerPage .bm-fail { border-left: .3em solid #cc3333; }
+                #BackupManagerPage .bm-row { display: flex; flex-wrap: wrap; gap: 1em; }
+                #BackupManagerPage .bm-row > .inputContainer { flex: 1 1 8em; }
+                #BackupManagerPage .bm-buttons { display: flex; flex-wrap: wrap; gap: .5em; margin: 1em 0; }
+                #BackupManagerPage .bm-buttons .emby-button { margin: 0; flex: 0 1 auto; }
+                #BackupManagerPage .bm-item { display: flex; flex-wrap: wrap; align-items: center; gap: .3em 1em; padding: .6em 0; border-bottom: 1px solid rgba(128,128,128,.25); }
+                #BackupManagerPage .bm-name { flex: 1 1 18em; word-break: break-all; }
+                #BackupManagerPage .bm-meta { opacity: .75; white-space: nowrap; }
+                #BackupManagerPage .bm-item .emby-button { margin: 0; white-space: nowrap; }
+                #BackupManagerPage .bm-secret-source { opacity: .7; font-size: .9em; }
+            </style>
+
+            <h2 class="sectionTitle">Backup Manager</h2>
+
+            <div id="bmStatus" class="bm-status">Loading status…</div>
+            <div class="bm-buttons">
+                <button is="emby-button" type="button" id="bmRun" class="raised button-submit"><span>Back up now</span></button>
+                <button is="emby-button" type="button" id="bmTest" class="raised"><span>Test destinations</span></button>
+                <button is="emby-button" type="button" id="bmRefresh" class="raised"><span>Refresh</span></button>
+            </div>
+            <div id="bmTestResult"></div>
+
+            <form id="BackupManagerForm">
+                <h3 class="sectionTitle">What to back up</h3>
+                <p class="fieldDescription">The database and configuration are always included. The schedule is set in Dashboard → Scheduled Tasks → Backup Manager.</p>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="IncludeMetadata"><span>Metadata (images, NFO)</span></label></div>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="IncludeSubtitles"><span>Subtitles</span></label></div>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="IncludeTrickplay"><span>Trickplay images (large)</span></label></div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" min="0" id="KeepLocalArchives" label="Archives to keep in the server backup folder (0 = keep all)">
+                </div>
+
+                <h3 class="sectionTitle">Retention on destinations</h3>
+                <p class="fieldDescription">Keeps the newest backup of each of the last N days, weeks and months. The newest backup is always kept. All zero = keep everything.</p>
+                <div class="bm-row">
+                    <div class="inputContainer"><input is="emby-input" type="number" min="0" id="KeepDaily" label="Daily"></div>
+                    <div class="inputContainer"><input is="emby-input" type="number" min="0" id="KeepWeekly" label="Weekly"></div>
+                    <div class="inputContainer"><input is="emby-input" type="number" min="0" id="KeepMonthly" label="Monthly"></div>
+                </div>
+
+                <h3 class="sectionTitle">Encryption</h3>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="EncryptCopies"><span>Encrypt copies (AES-256 zip)</span></label></div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="SecretEncryptionPassword" autocomplete="new-password" label="Encryption password">
+                    <div class="fieldDescription">Leave empty to keep the current one. <span class="bm-secret-source" data-secret="EncryptionPassword"></span> Without it the copies cannot be restored: store it somewhere else too.</div>
+                </div>
+
+                <h3 class="sectionTitle">Local folder or NAS</h3>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="LocalEnabled"><span>Copy to a folder</span></label></div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="LocalPath" label="Absolute folder path (for example a mounted NAS share)">
+                </div>
+
+                <h3 class="sectionTitle">S3-compatible storage</h3>
+                <p class="fieldDescription">AWS S3, Backblaze B2, Cloudflare R2, MinIO, Wasabi…</p>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="S3Enabled"><span>Copy to S3</span></label></div>
+                <div class="inputContainer"><input is="emby-input" type="url" id="S3ServiceUrl" label="Endpoint URL (empty = AWS)"></div>
+                <div class="bm-row">
+                    <div class="inputContainer"><input is="emby-input" type="text" id="S3Region" label="Region"></div>
+                    <div class="inputContainer"><input is="emby-input" type="text" id="S3Bucket" label="Bucket"></div>
+                    <div class="inputContainer"><input is="emby-input" type="text" id="S3Prefix" label="Prefix (folder)"></div>
+                </div>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="S3ForcePathStyle"><span>Path-style addressing (MinIO and most non-AWS services)</span></label></div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="SecretS3AccessKey" autocomplete="off" label="Access key">
+                    <div class="fieldDescription">Leave empty to keep the current one. <span class="bm-secret-source" data-secret="S3AccessKey"></span></div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="SecretS3SecretKey" autocomplete="new-password" label="Secret key">
+                    <div class="fieldDescription">Leave empty to keep the current one. <span class="bm-secret-source" data-secret="S3SecretKey"></span></div>
+                </div>
+
+                <h3 class="sectionTitle">Webhook</h3>
+                <div class="inputContainer">
+                    <input is="emby-input" type="url" id="WebhookUrl" label="URL (receives a JSON POST)">
+                </div>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnFailure"><span>Notify on failure</span></label></div>
+                <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="WebhookOnSuccess"><span>Notify on success</span></label></div>
+
+                <div class="bm-buttons">
+                    <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
+                </div>
+            </form>
+
+            <h3 class="sectionTitle">Backups on destinations</h3>
+            <p class="fieldDescription">"Bring back" copies a backup into the server backup folder (decrypted). Then restore it from Dashboard → Backups.</p>
+            <div id="bmBackups"></div>
+        </div>
+    </div>
+    <script type="text/javascript">
+        (function () {
+            var pluginId = '959379ff-76e0-4e5b-ac0c-ec7f81a6c609';
+            var page = document.querySelector('#BackupManagerPage');
+            var checkboxes = ['IncludeMetadata', 'IncludeSubtitles', 'IncludeTrickplay', 'EncryptCopies', 'LocalEnabled', 'S3Enabled', 'S3ForcePathStyle', 'WebhookOnFailure', 'WebhookOnSuccess'];
+            var texts = ['LocalPath', 'S3ServiceUrl', 'S3Region', 'S3Bucket', 'S3Prefix', 'WebhookUrl'];
+            var numbers = ['KeepDaily', 'KeepWeekly', 'KeepMonthly', 'KeepLocalArchives'];
+            var secrets = ['EncryptionPassword', 'S3AccessKey', 'S3SecretKey'];
+
+            function $(id) { return page.querySelector('#' + id); }
+            function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+            function api(method, path, body) {
+                var options = { type: method, url: ApiClient.getUrl(path), dataType: 'json' };
+                if (body !== undefined) { options.data = JSON.stringify(body); options.contentType = 'application/json'; }
+                return ApiClient.ajax(options);
+            }
+            function send(method, path, body) {
+                var options = { type: method, url: ApiClient.getUrl(path) };
+                if (body !== undefined) { options.data = JSON.stringify(body); options.contentType = 'application/json'; }
+                return ApiClient.ajax(options);
+            }
+            function errorText(e) {
+                if (e && typeof e.json === 'function') { return e.json().then(function (j) { return j.error || e.statusText; }, function () { return e.statusText || String(e.status); }); }
+                return Promise.resolve((e && (e.message || e.statusText)) || 'Request failed');
+            }
+            function when(iso) { return iso ? new Date(iso).toLocaleString() : '—'; }
+            function size(bytes) {
+                if (!bytes) { return '—'; }
+                var units = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+                while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+                return bytes.toFixed(i ? 1 : 0) + ' ' + units[i];
+            }
+            function sourceLabel(source) {
+                return source === 'environment' ? 'Set by environment variable.' : source === 'stored' ? 'Currently set.' : 'Not set.';
+            }
+
+            function loadStatus() {
+                return api('GET', 'BackupManager/Status').then(function (s) {
+                    var box = $('bmStatus');
+                    var run = s.lastRun;
+                    box.className = 'bm-status ' + (run ? (run.Success || run.success ? 'bm-ok' : 'bm-fail') : '');
+                    if (!run) {
+                        box.innerHTML = s.running ? '<b>Backup running…</b>' : '<b>No backup yet.</b>';
+                    } else {
+                        var ok = run.Success !== undefined ? run.Success : run.success;
+                        var dests = (run.Destinations || run.destinations || []).map(function (d) {
+                            var good = d.Success !== undefined ? d.Success : d.success;
+                            return esc(d.Name || d.name) + ': ' + (good ? 'ok' : 'failed — ' + esc(d.Error || d.error));
+                        }).join('<br>');
+                        box.innerHTML = (s.running ? '<b>Backup running…</b><br>' : '')
+                            + '<b>Last backup: ' + (ok ? 'succeeded' : 'FAILED') + '</b> — ' + esc(when(run.FinishedUtc || run.finishedUtc))
+                            + '<br>' + esc(run.FileName || run.fileName || '') + ' · ' + esc(size(run.SizeBytes || run.sizeBytes)) + ((run.Encrypted || run.encrypted) ? ' · encrypted' : '')
+                            + (ok ? '' : '<br>Error: ' + esc(run.Error || run.error))
+                            + (dests ? '<br>' + dests : '')
+                            + (s.lastSuccess && !ok ? '<br>Last success: ' + esc(when(s.lastSuccess.FinishedUtc || s.lastSuccess.finishedUtc)) : '');
+                    }
+                    var sources = s.secrets || {};
+                    page.querySelectorAll('.bm-secret-source').forEach(function (el) {
+                        el.textContent = sourceLabel(sources[el.getAttribute('data-secret')]);
+                    });
+                }, function (e) {
+                    return errorText(e).then(function (t) { $('bmStatus').textContent = 'Could not load status: ' + t; });
+                });
+            }
+
+            function loadBackups(config) {
+                var container = $('bmBackups');
+                var ids = [];
+                if (config.LocalEnabled) { ids.push('local'); }
+                if (config.S3Enabled) { ids.push('s3'); }
+                if (!ids.length) { container.innerHTML = '<p>No destination enabled.</p>'; return Promise.resolve(); }
+                container.innerHTML = '';
+                return Promise.all(ids.map(function (id) {
+                    var section = document.createElement('div');
+                    section.innerHTML = '<h4>' + (id === 'local' ? 'Folder' : 'S3') + '</h4><p>Loading…</p>';
+                    container.appendChild(section);
+                    return api('GET', 'BackupManager/Destinations/' + id + '/Backups').then(function (list) {
+                        if (!list.length) { section.querySelector('p').textContent = 'No backups yet.'; return; }
+                        var rows = list.map(function (b) {
+                            var name = b.Name || b.name;
+                            return '<div class="bm-item"><div class="bm-name">' + esc(name) + '</div><div class="bm-meta">' + esc(when(b.CreatedUtc || b.createdUtc)) + ' · ' + esc(size(b.SizeBytes || b.sizeBytes))
+                                + '</div><button is="emby-button" type="button" class="raised bm-retrieve" data-id="' + esc(id) + '" data-name="' + esc(name) + '"><span>Bring back</span></button></div>';
+                        }).join('');
+                        section.innerHTML = '<h4>' + (id === 'local' ? 'Folder' : 'S3') + '</h4>' + rows;
+                    }, function (e) {
+                        return errorText(e).then(function (t) { section.querySelector('p').textContent = 'Could not list: ' + t; });
+                    });
+                }));
+            }
+
+            function load() {
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    checkboxes.forEach(function (k) { $(k).checked = !!config[k]; });
+                    texts.forEach(function (k) { $(k).value = config[k] || ''; });
+                    numbers.forEach(function (k) { $(k).value = config[k] == null ? 0 : config[k]; });
+                    secrets.forEach(function (k) { $('Secret' + k).value = ''; });
+                    return Promise.all([loadStatus(), loadBackups(config)]);
+                }).then(function () { Dashboard.hideLoadingMsg(); }, function () { Dashboard.hideLoadingMsg(); });
+            }
+
+            page.addEventListener('pageshow', load);
+
+            $('BackupManagerForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                var update = {}, changed = false;
+                secrets.forEach(function (k) {
+                    var v = $('Secret' + k).value;
+                    if (v) { update[k] = v; changed = true; } else { update[k] = null; }
+                });
+                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    checkboxes.forEach(function (k) { config[k] = $(k).checked; });
+                    texts.forEach(function (k) { config[k] = $(k).value.trim(); });
+                    numbers.forEach(function (k) { config[k] = Math.max(0, parseInt($(k).value, 10) || 0); });
+                    return (changed ? send('POST', 'BackupManager/Secrets', update) : Promise.resolve())
+                        .then(function () { return ApiClient.updatePluginConfiguration(pluginId, config); });
+                }).then(function (result) {
+                    Dashboard.processPluginConfigurationUpdateResult(result);
+                    load();
+                }, function (err) {
+                    Dashboard.hideLoadingMsg();
+                    errorText(err).then(function (t) { Dashboard.alert('Could not save: ' + t); });
+                });
+                return false;
+            });
+
+            $('bmRun').addEventListener('click', function () {
+                send('POST', 'BackupManager/Run').then(function () {
+                    Dashboard.alert('Backup started. Refresh in a moment to see the result.');
+                    setTimeout(loadStatus, 1500);
+                }, function (e) { errorText(e).then(function (t) { Dashboard.alert('Could not start: ' + t); }); });
+            });
+
+            $('bmRefresh').addEventListener('click', load);
+
+            $('bmTest').addEventListener('click', function () {
+                var out = $('bmTestResult');
+                out.textContent = 'Testing… (save first if you changed settings)';
+                api('POST', 'BackupManager/Destinations/Test').then(function (results) {
+                    if (!results.length) { out.textContent = 'No destination enabled.'; return; }
+                    out.innerHTML = results.map(function (r) {
+                        return '<p>' + esc(r.name) + ': ' + (r.success ? 'ok, ' + r.backups + ' backup(s) found' : 'failed — ' + esc(r.error)) + '</p>';
+                    }).join('');
+                }, function (e) { errorText(e).then(function (t) { out.textContent = 'Test failed: ' + t; }); });
+            });
+
+            $('bmBackups').addEventListener('click', function (e) {
+                var button = e.target.closest('.bm-retrieve');
+                if (!button) { return; }
+                var id = button.getAttribute('data-id'), name = button.getAttribute('data-name');
+                Dashboard.showLoadingMsg();
+                api('POST', 'BackupManager/Destinations/' + encodeURIComponent(id) + '/Backups/' + encodeURIComponent(name) + '/Retrieve').then(function (r) {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('Copied to the server backup folder as ' + (r.fileName || r.FileName) + '. Restore it from Dashboard → Backups.');
+                }, function (err) {
+                    Dashboard.hideLoadingMsg();
+                    errorText(err).then(function (t) { Dashboard.alert('Could not bring back: ' + t); });
+                });
+            });
+        })();
+    </script>
+</div>
+</body>
+</html>

@@ -1,0 +1,12 @@
+name: "Backup Manager"
+guid: "959379ff-76e0-4e5b-ac0c-ec7f81a6c609"
+targetAbi: "12.0.0.0"
+owner: "GustavoGebhardt"
+category: "General"
+overview: "Scheduled backups with retention, encryption and copies to a folder, NAS or S3"
+description: >
+  Completes Jellyfin's built-in backup: runs it on a schedule, keeps a daily/weekly/monthly
+  history, optionally encrypts the copies (AES-256 zip), copies them to a local folder or NAS
+  and to S3-compatible storage (AWS, Backblaze B2, Cloudflare R2, MinIO), reports the last run
+  in the dashboard and over the API, can call a webhook, and brings a copy back for Jellyfin's
+  own restore.

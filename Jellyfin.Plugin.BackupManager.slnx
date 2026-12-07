@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Jellyfin.Plugin.BackupManager/Jellyfin.Plugin.BackupManager.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Jellyfin.Plugin.BackupManager.Tests/Jellyfin.Plugin.BackupManager.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,60 @@
+name: Release
+
+# Pushing a tag like v1.2.3 builds plugin version 1.2.3.0, attaches the zip to a GitHub release
+# and adds it to manifest.json on the gh-pages branch (the plugin repository URL).
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Test
+        run: dotnet test -c Release
+      - name: Package
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          version="${TAG#v}.0"
+          zip=$(bash scripts/package.sh "$version" "https://github.com/$REPO/releases/tag/$TAG" | tail -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: gh release create "$TAG" "$ZIP" "$ZIP.sha256" --title "$TAG" --generate-notes --verify-tag
+      - name: Update manifest on gh-pages
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          url="https://github.com/$REPO/releases/download/$TAG/$(basename "$ZIP")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin gh-pages; then
+            git worktree add pages origin/gh-pages
+            git -C pages checkout -B gh-pages
+          else
+            git worktree add --orphan -b gh-pages pages
+          fi
+          python3 scripts/update-manifest.py pages/manifest.json artifacts/stage/meta.json "$url" "$(cat "$ZIP.md5")"
+          git -C pages add manifest.json
+          git -C pages commit -m "chore: add $TAG to manifest"
+          git -C pages push origin gh-pages

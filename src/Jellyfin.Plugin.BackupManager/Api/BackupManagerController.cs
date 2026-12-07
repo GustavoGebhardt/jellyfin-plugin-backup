@@ -1,0 +1,196 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
+using System.Linq;
+using System.Net.Mime;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.BackupManager.Configuration;
+using Jellyfin.Plugin.BackupManager.Core;
+using MediaBrowser.Model.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Jellyfin.Plugin.BackupManager.Api;
+
+/// <summary>Request body to set or clear secrets. Null = unchanged, empty = clear.</summary>
+public sealed record SecretsUpdate(string? EncryptionPassword, string? S3AccessKey, string? S3SecretKey);
+
+/// <summary>
+/// Backup Manager API. Admin only (an admin API key works, for monitoring).
+/// Secrets can be set here but are never returned.
+/// </summary>
+[ApiController]
+[Route("BackupManager")]
+[Authorize(Policy = "RequiresElevation")]
+[Produces(MediaTypeNames.Application.Json)]
+public class BackupManagerController : ControllerBase
+{
+    private readonly StateStore _state;
+    private readonly SecretStore _secrets;
+    private readonly BackupRetriever _retriever;
+    private readonly IBackupCreator _creator;
+    private readonly ITaskManager _taskManager;
+
+    public BackupManagerController(StateStore state, SecretStore secrets, BackupRetriever retriever, IBackupCreator creator, ITaskManager taskManager)
+    {
+        _state = state;
+        _secrets = secrets;
+        _retriever = retriever;
+        _creator = creator;
+        _taskManager = taskManager;
+    }
+
+    private static PluginConfiguration Config => Plugin.Instance?.Configuration ?? new PluginConfiguration();
+
+    /// <summary>
+    /// Status of the last backup, for the dashboard and for monitoring. With
+    /// <c>?failIfUnhealthy=true</c> answers 503 when the last run failed or there was none,
+    /// so a plain HTTP monitor (Uptime Kuma…) can alert.
+    /// </summary>
+    [HttpGet("Status")]
+    public ActionResult<object> GetStatus([FromQuery] bool failIfUnhealthy = false)
+    {
+        var state = _state.Load();
+        var healthy = state.LastRun?.Success == true;
+        var body = new
+        {
+            healthy,
+            running = BackupRunner.IsRunning,
+            lastRun = state.LastRun,
+            lastSuccess = state.LastSuccess,
+            hoursSinceLastSuccess = state.LastSuccess is null
+                ? (double?)null
+                : Math.Round((DateTimeOffset.UtcNow - state.LastSuccess.FinishedUtc).TotalHours, 1),
+            secrets = SecretNames.EnvironmentVariables.Keys.ToDictionary(n => n, _secrets.SourceOf),
+        };
+        return failIfUnhealthy && !healthy ? StatusCode(StatusCodes.Status503ServiceUnavailable, body) : Ok(body);
+    }
+
+    /// <summary>Starts the backup task now (same as running it from Scheduled Tasks).</summary>
+    [HttpPost("Run")]
+    public ActionResult Run()
+    {
+        if (BackupRunner.IsRunning)
+        {
+            return Conflict(new { error = "A backup is already running." });
+        }
+
+        _taskManager.QueueScheduledTask<BackupTask>();
+        return Accepted();
+    }
+
+    /// <summary>Checks that every enabled destination can be reached and listed.</summary>
+    [HttpPost("Destinations/Test")]
+    public async Task<ActionResult<object>> TestDestinations(CancellationToken cancellationToken)
+    {
+        var results = new List<object>();
+        foreach (var id in EnabledIds(Config))
+        {
+            try
+            {
+                var destination = _retriever.Find(Config, id);
+                try
+                {
+                    var list = await destination.ListAsync(cancellationToken).ConfigureAwait(false);
+                    results.Add(new { id, success = true, name = destination.DisplayName, backups = list.Count, error = (string?)null });
+                }
+                finally
+                {
+                    (destination as IDisposable)?.Dispose();
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                results.Add(new { id, success = false, name = id, backups = 0, error = ex.Message });
+            }
+        }
+
+        return Ok(results);
+    }
+
+    /// <summary>Lists the backups this plugin wrote to a destination, newest first.</summary>
+    [HttpGet("Destinations/{id}/Backups")]
+    public async Task<ActionResult<IEnumerable<RemoteBackup>>> ListBackups([FromRoute, Required] string id, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var destination = _retriever.Find(Config, id);
+            try
+            {
+                var list = await destination.ListAsync(cancellationToken).ConfigureAwait(false);
+                return Ok(list.OrderByDescending(b => b.CreatedUtc));
+            }
+            finally
+            {
+                (destination as IDisposable)?.Dispose();
+            }
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { error = ex.Message });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Copies a backup from a destination into the server backup folder (decrypting it), so it
+    /// shows up in Dashboard → Backups and can be restored with Jellyfin's own restore.
+    /// </summary>
+    [HttpPost("Destinations/{id}/Backups/{name}/Retrieve")]
+    public async Task<ActionResult<object>> Retrieve([FromRoute, Required] string id, [FromRoute, Required] string name, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var path = await _retriever.RetrieveAsync(Config, id, name, _creator.BackupFolder, cancellationToken).ConfigureAwait(false);
+            return Ok(new { path, fileName = System.IO.Path.GetFileName(path) });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { error = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>Where each secret comes from ("environment", "stored", "missing"). Never the value.</summary>
+    [HttpGet("Secrets")]
+    public ActionResult<object> GetSecrets()
+        => Ok(SecretNames.EnvironmentVariables.Keys.ToDictionary(n => n, _secrets.SourceOf));
+
+    /// <summary>Sets or clears secrets. Null fields are left unchanged; empty strings clear.</summary>
+    [HttpPost("Secrets")]
+    public ActionResult SetSecrets([FromBody, Required] SecretsUpdate update)
+    {
+        _secrets.Update(new Dictionary<string, string?>
+        {
+            [SecretNames.EncryptionPassword] = update.EncryptionPassword,
+            [SecretNames.S3AccessKey] = update.S3AccessKey,
+            [SecretNames.S3SecretKey] = update.S3SecretKey,
+        });
+        return NoContent();
+    }
+
+    private static IEnumerable<string> EnabledIds(PluginConfiguration config)
+    {
+        if (config.LocalEnabled)
+        {
+            yield return "local";
+        }
+
+        if (config.S3Enabled)
+        {
+            yield return "s3";
+        }
+    }
+}
