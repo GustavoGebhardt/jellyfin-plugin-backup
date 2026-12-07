@@ -150,6 +150,11 @@ with GET:
 | Uptime Kuma (Push) | — | `https://kuma.example/api/push/<token>?status=up&msg=OK` | `https://kuma.example/api/push/<token>?status=down&msg=failed` |
 | Cronitor | `https://cronitor.link/p/<key>/<job>?state=run` | `…?state=complete` | `…?state=fail` |
 
+With Uptime Kuma Push, leave the **start URL empty**: Kuma counts every push as a sign of
+life, so a "start" ping would hide a backup that hung after starting. Use only the success
+(`status=up`) and failure (`status=down`) URLs. Healthchecks.io and Cronitor treat "start"
+as a separate state, so for them all three URLs are fine.
+
 A failing heartbeat only logs a warning (host only, never the URL) and does not fail the backup.
 
 ### Webhook
