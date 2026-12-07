@@ -3,6 +3,14 @@
     "guid": "959379ff-76e0-4e5b-ac0c-ec7f81a6c609",
     "versions": [
       {
+        "version": "1.2.2.0",
+        "changelog": "https://github.com/GustavoGebhardt/jellyfin-plugin-backup/releases/tag/v1.2.2",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/GustavoGebhardt/jellyfin-plugin-backup/releases/download/v1.2.2/backup-manager_1.2.2.0.zip",
+        "checksum": "7b8114f878d651704bb8cd20ae2e5e26",
+        "timestamp": "2026-12-07T19:06:22Z"
+      },
+      {
         "version": "1.2.1.0",
         "changelog": "https://github.com/GustavoGebhardt/jellyfin-plugin-backup/releases/tag/v1.2.1",
         "targetAbi": "12.0.0.0",
